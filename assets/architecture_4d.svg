@@ -104,7 +104,7 @@
   <g transform="translate(44, 570)">
     <rect x="0" y="0" width="312" height="64" rx="10" fill="#F5EFE3" stroke="#DFD3BF" stroke-width="1" />
     <text x="14" y="20" class="sans" font-size="10.5" font-weight="700" fill="#6B6258" letter-spacing="0.5">6 ROLE PROFILES</text>
-    <text x="14" y="39" class="mono" font-size="9.4" font-weight="700" fill="#2C2825">orchestrator · coding · visual · writing · ops · critic</text>
+    <text x="156" y="39" text-anchor="middle" class="mono" font-size="8.6" font-weight="700" fill="#2C2825">orchestrator · coding · visual · writing · ops · critic</text>
     <text x="14" y="55" class="sans" font-size="10.2" fill="#5C544B">Actions: KEEP · TRIM · COMPACT (8-gate) · HANDOFF</text>
   </g>
 

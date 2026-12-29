@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 400" width="1160" height="400" role="img" aria-label="handoff-mem dual chat window handoff demo: old window generates 1-line pointer seed, new window pastes and resumes">
+  <defs>
+    <clipPath id="leftWinClip">
+      <rect x="6" y="10" width="526" height="380" rx="12" />
+    </clipPath>
+    <clipPath id="rightWinClip">
+      <rect x="628" y="10" width="526" height="380" rx="12" />
+    </clipPath>
+    <marker id="arrowTeal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2E8B7D" />
+    </marker>
+    <filter id="winShadow" x="-3%" y="-3%" width="106%" height="108%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#000000" flood-opacity="0.22" />
+    </filter>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace; }
+    </style>
+  </defs>
+
+  <!-- ================= LEFT WINDOW: Old Window #1 ================= -->
+  <g filter="url(#winShadow)">
+    <rect x="6" y="10" width="526" height="380" rx="12" fill="#131720" stroke="#2D3748" stroke-width="1.3" />
+  </g>
+  <g clip-path="url(#leftWinClip)">
+    <rect x="6" y="10" width="526" height="32" fill="#1B2130" />
+    <line x1="6" y1="42" x2="532" y2="42" stroke="#273142" stroke-width="1" />
+    <circle cx="24" cy="26" r="4.5" fill="#FF5F56" />
+    <circle cx="39" cy="26" r="4.5" fill="#FFBD2E" />
+    <circle cx="54" cy="26" r="4.5" fill="#27C93F" />
+    <text x="269" y="30" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="#94A3B8">Old Window · #1 (48 turns · 16 PNGs)</text>
+
+    <!-- User Bubble -->
+    <rect x="168" y="56" width="346" height="34" rx="10" fill="#1E293B" stroke="#334155" stroke-width="1" />
+    <text x="182" y="77.5" class="sans" font-size="11.8" font-weight="500" fill="#F1F5F9">Long chat — check status &amp; hand off to a new window</text>
+
+    <!-- Tool Call 1 -->
+    <rect x="22" y="102" width="492" height="27" rx="6" fill="#171E2C" stroke="#253045" stroke-width="1" />
+    <circle cx="36" cy="115.5" r="6" fill="#14352A" stroke="#2E8B7D" stroke-width="0.9" />
+    <path d="M 33.4 115.5 L 35.3 117.5 L 39 113.5" fill="none" stroke="#4ADE80" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+    <text x="49" y="119.5" class="mono" font-size="10.8" font-weight="600" fill="#E2E8F0">handoff-mem.session_status</text>
+    <text x="502" y="119.5" text-anchor="end" class="mono" font-size="10.2"><tspan fill="#FBBF24" font-weight="700">YELLOW</tspan><tspan fill="#64748B"> · </tspan><tspan fill="#CBD5E1">COLD (420s)</tspan><tspan fill="#64748B"> · </tspan><tspan fill="#64D2BE" font-weight="700">HANDOFF</tspan></text>
+
+    <!-- Tool Call 2 -->
+    <rect x="22" y="136" width="492" height="27" rx="6" fill="#171E2C" stroke="#253045" stroke-width="1" />
+    <circle cx="36" cy="149.5" r="6" fill="#14352A" stroke="#2E8B7D" stroke-width="0.9" />
+    <path d="M 33.4 149.5 L 35.3 151.5 L 39 147.5" fill="none" stroke="#4ADE80" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+    <text x="49" y="153.5" class="mono" font-size="10.8" font-weight="600" fill="#E2E8F0">handoff-mem.handoff_create</text>
+    <text x="502" y="153.5" text-anchor="end" class="mono" font-size="10.2"><tspan fill="#4ADE80" font-weight="700">G1–G5 PASS</tspan><tspan fill="#64748B"> · </tspan><tspan fill="#94A3B8">42 lines</tspan></text>
+
+    <!-- AI Reply -->
+    <text x="24" y="186" class="sans" font-size="12" fill="#CBD5E1">Snapshot saved. Paste this 1 line into a new chat:</text>
+
+    <!-- Embedded Pointer Seed Code Block (10.2px mono, exact render_pointer_seed) -->
+    <rect x="22" y="198" width="492" height="126" rx="7" fill="#0D1119" stroke="#253045" stroke-width="1" />
+    <rect x="22" y="198" width="3.5" height="126" rx="1.5" fill="#2E8B7D" />
+    <text x="36" y="219" class="mono" font-size="10.2"><tspan fill="#64D2BE" font-weight="700">[handoff-mem]</tspan><tspan fill="#E2E8F0"> Resume task=refactor-1 role=coding: read</tspan></text>
+    <text x="36" y="241" class="mono" font-size="10.2" fill="#93C5FD">.handoff-mem/hot/default/refactor-1/snapshots/ho-refactor-1-1-79c1c0.md</text>
+    <text x="36" y="263" class="mono" font-size="10.2"><tspan fill="#FBBF24">(sha256:791afec56713)</tspan><tspan fill="#CBD5E1">, verify live repo/state before mutating,</tspan></text>
+    <text x="36" y="285" class="mono" font-size="10.2" fill="#CBD5E1">do not re-propose dead ends,</text>
+    <text x="36" y="307" class="mono" font-size="10.2"><tspan fill="#CBD5E1">and execute </tspan><tspan fill="#FCA5A5" font-weight="700">ONLY Next Step:</tspan><tspan fill="#86EFAC" font-weight="700"> Add lineage tests</tspan></text>
+
+    <!-- Minimal Input Bar -->
+    <rect x="22" y="344" width="492" height="30" rx="7" fill="#181F2D" stroke="#253045" stroke-width="1" />
+    <text x="36" y="363" class="sans" font-size="11" fill="#475569">Safe to close this window — old screenshots stay behind…</text>
+  </g>
+
+  <!-- ================= CENTER ARROW ================= -->
+  <text x="580" y="186" text-anchor="middle" class="sans" font-size="11.2" font-weight="700" fill="#2E8B7D">Paste 1 line</text>
+  <line x1="544" y1="202" x2="612" y2="202" stroke="#2E8B7D" stroke-width="2.2" marker-end="url(#arrowTeal)" />
+
+  <!-- ================= RIGHT WINDOW: New Window #2 ================= -->
+  <g filter="url(#winShadow)">
+    <rect x="628" y="10" width="526" height="380" rx="12" fill="#131720" stroke="#2D3748" stroke-width="1.3" />
+  </g>
+  <g clip-path="url(#rightWinClip)">
+    <rect x="628" y="10" width="526" height="32" fill="#1B2130" />
+    <line x1="628" y1="42" x2="1154" y2="42" stroke="#273142" stroke-width="1" />
+    <circle cx="646" cy="26" r="4.5" fill="#FF5F56" />
+    <circle cx="661" cy="26" r="4.5" fill="#FFBD2E" />
+    <circle cx="676" cy="26" r="4.5" fill="#27C93F" />
+    <text x="891" y="30" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="#94A3B8">New Window · #2 (0 old PNGs)</text>
+
+    <!-- User Pasted Bubble -->
+    <rect x="742" y="56" width="394" height="34" rx="10" fill="#142625" stroke="#2E8B7D" stroke-width="1.2" />
+    <text x="756" y="77" class="mono" font-size="10.2"><tspan fill="#64D2BE" font-weight="700">[handoff-mem]</tspan><tspan fill="#E2E8F0"> Resume task=refactor-1 ... </tspan><tspan fill="#FBBF24">(sha256:791afec56713)</tspan></text>
+
+    <!-- Tool Call 1 -->
+    <rect x="644" y="102" width="492" height="27" rx="6" fill="#171E2C" stroke="#253045" stroke-width="1" />
+    <circle cx="658" cy="115.5" r="6" fill="#14352A" stroke="#2E8B7D" stroke-width="0.9" />
+    <path d="M 655.4 115.5 L 657.3 117.5 L 661 113.5" fill="none" stroke="#4ADE80" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+    <text x="671" y="119.5" class="mono" font-size="10.8"><tspan fill="#E2E8F0" font-weight="600">Read </tspan><tspan fill="#93C5FD">snapshots/ho-refactor-1-1-79c1c0.md</tspan></text>
+    <text x="1124" y="119.5" text-anchor="end" class="mono" font-size="10.2" font-weight="700" fill="#4ADE80">sha256 ok</text>
+
+    <!-- Tool Call 2 -->
+    <rect x="644" y="136" width="492" height="27" rx="6" fill="#171E2C" stroke="#253045" stroke-width="1" />
+    <circle cx="658" cy="149.5" r="6" fill="#14352A" stroke="#2E8B7D" stroke-width="0.9" />
+    <path d="M 655.4 149.5 L 657.3 151.5 L 661 147.5" fill="none" stroke="#4ADE80" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+    <text x="671" y="153.5" class="mono" font-size="10.8" font-weight="600" fill="#E2E8F0">handoff-mem.memory_search</text>
+    <text x="1124" y="153.5" text-anchor="end" class="mono" font-size="10.2"><tspan fill="#64D2BE" font-weight="700">2 active</tspan><tspan fill="#64748B"> · </tspan><tspan fill="#F4A261" font-weight="700">1 [DEAD_END]</tspan></text>
+
+    <!-- AI Reply -->
+    <text x="646" y="190" class="sans" font-size="12" fill="#E2E8F0">Loaded active decisions &amp; dead-ends. Verifying repo</text>
+    <text x="646" y="212" class="sans" font-size="12" fill="#E2E8F0">and running <tspan class="mono" font-size="11.2" font-weight="700" fill="#86EFAC">Next Step</tspan>: Add lineage tests…</text>
+
+    <!-- Live Execution Output Slice (real test in tests/test_cold_db.py) -->
+    <rect x="644" y="232" width="492" height="92" rx="7" fill="#0D1119" stroke="#253045" stroke-width="1" />
+    <circle cx="660" cy="252" r="4" fill="#2E8B7D" />
+    <text x="672" y="256" class="mono" font-size="10.3" fill="#94A3B8">Running </text>
+    <text x="724" y="256" class="mono" font-size="10.3" font-weight="600" fill="#E2E8F0">pytest tests/test_cold_db.py -k single_successor</text>
+    <line x1="658" y1="268" x2="1122" y2="268" stroke="#1E293B" stroke-width="1" />
+    <text x="658" y="288" class="mono" font-size="10" fill="#86EFAC">test_single_successor_unique_constraint_cas_and_handoff_heads  PASSED</text>
+    <text x="658" y="308" class="mono" font-size="10.2" fill="#64748B">Context: 2.1% · Old-media replay: 0 B · Active vault ready</text>
+
+    <!-- Minimal Input Bar -->
+    <rect x="644" y="344" width="492" height="30" rx="7" fill="#181F2D" stroke="#253045" stroke-width="1" />
+    <text x="658" y="363" class="sans" font-size="11" fill="#475569">Continue coding or review test output…</text>
+  </g>
+</svg>
