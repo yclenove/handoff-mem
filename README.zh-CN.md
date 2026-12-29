@@ -8,6 +8,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/yclenove/handoff-mem/ci.yml?style=flat-square&label=CI)](https://github.com/yclenove/handoff-mem/actions/workflows/ci.yml)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-527BB3?style=flat-square)](https://www.python.org/downloads/)
 [![Multi-Harness MCP](https://img.shields.io/badge/MCP%202024--11--05-6%20Harnesses-D96B43?style=flat-square)](#六大-harness-零侵入适配与-6-个正交-mcp-工具)
+[![LINUX DO](https://img.shields.io/badge/LINUX%20DO-%E5%BC%80%E6%BA%90%E7%A4%BE%E5%8C%BA-1F2328?style=flat-square&logo=linux&logoColor=white)](https://linux.do/)
 
 *本地优先、无需独立守护进程的 AI 编程 Agent 会话交接与状态机记忆引擎——跨 6 大 Harness 平衡准确度、心流、多模态网线流量（W5）与 Prompt Cache 热冷窗。*
 
@@ -287,9 +288,9 @@ handoff-mem doctor
 - **无需独立守护进程**：stdio MCP 进程由宿主客户端按需拉起与托管。
 - **凭据安全提醒**：工具内置最佳努力凭据模式扫描用于辅助拦截，但请**切勿将密码、API Key 或私密 Token 写入交接单或冷记忆**，分享给模型或他人前请人工复核内容。
 
-### 社区与致谢
+### 友情链接与社区致谢
 
-感谢 [LINUX DO](https://linux.do/) 社区的技术分享与开源交流氛围。
+- **友情链接**：[![LINUX DO](https://img.shields.io/badge/LINUX%20DO-%E5%BC%80%E6%BA%90%E7%A4%BE%E5%8C%BA-1F2328?style=flat-square&logo=linux&logoColor=white)](https://linux.do/) — 感谢 [LINUX DO](https://linux.do/) 社区（`https://linux.do/`）的技术分享与开源交流氛围。
 
 本项目的设计也受到 [`thedotmack/claude-mem`](https://github.com/thedotmack/claude-mem)、[`alexknowshtml/claude-auto-handoff`](https://github.com/alexknowshtml/claude-auto-handoff) 和 [`nanafy/memhole`](https://github.com/nanafy/memhole) 等开源项目的启发。
 

@@ -8,6 +8,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/yclenove/handoff-mem/ci.yml?style=flat-square&label=CI)](https://github.com/yclenove/handoff-mem/actions/workflows/ci.yml)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-527BB3?style=flat-square)](https://www.python.org/downloads/)
 [![Multi-Harness MCP](https://img.shields.io/badge/MCP%202024--11--05-6%20Harnesses-D96B43?style=flat-square)](#6-harnesses--6-orthogonal-mcp-tools)
+[![LINUX DO](https://img.shields.io/badge/LINUX%20DO-Community-1F2328?style=flat-square&logo=linux&logoColor=white)](https://linux.do/)
 
 *Local-first, zero-standalone-daemon session handoff & state-machine memory for AI coding agents — balancing Accuracy, Flow, Multimodal Wire Bytes (W5), and Prompt Cache TTL across 6 harnesses.*
 
@@ -287,9 +288,9 @@ All deep-dive engineering docs and visual assets live right inside this reposito
 - **No standalone daemon**: The stdio MCP server is spawned and managed on demand by your host client.
 - **Credential hygiene**: Best-effort secret pattern scanning helps flag suspected credentials, but never put passwords, API keys, or private tokens into handoffs or cold memory — review generated content before sharing it with a model or another person.
 
-### Acknowledgments
+### Community, Friend Link & Acknowledgments
 
-Thanks to the [LINUX DO](https://linux.do/) community for its technical discussions and open-source knowledge sharing.
+- **Community Friend Link**: [![LINUX DO](https://img.shields.io/badge/LINUX%20DO-Community-1F2328?style=flat-square&logo=linux&logoColor=white)](https://linux.do/) — Thanks to the [LINUX DO](https://linux.do/) community (`https://linux.do/`) for its technical discussions and open-source knowledge sharing.
 
 Design ideas were also inspired by [`thedotmack/claude-mem`](https://github.com/thedotmack/claude-mem), [`alexknowshtml/claude-auto-handoff`](https://github.com/alexknowshtml/claude-auto-handoff), and [`nanafy/memhole`](https://github.com/nanafy/memhole).
 
