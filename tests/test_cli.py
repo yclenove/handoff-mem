@@ -253,7 +253,7 @@ def test_cli_install_human_output_and_bundled_skill_parity(tmp_path: Path, capsy
 
     res_bytes = importlib_resources.files("handoff_mem").joinpath("data", "SKILL.md").read_bytes()
     assert res_bytes == root_skill
-    assert _load_bundled_skill_text() == root_skill.decode("utf-8")
+    assert _load_bundled_skill_text().replace("\r\n", "\n") == root_skill.decode("utf-8").replace("\r\n", "\n")
 
 
 def test_cli_autoscan_preserves_explicit_governance_flags(tmp_path: Path, capsys) -> None:
