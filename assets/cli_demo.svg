@@ -1,162 +1,60 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 740" width="1200" height="740" role="img" aria-label="handoff-mem CLI Demo: real cold-cache status check and G1-G5 gated handoff">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 508" width="1200" height="508" role="img" aria-label="handoff-mem v0.3.0 real CLI stdout for status, config show, and gated handoff">
   <defs>
-    <clipPath id="winClip">
-      <rect x="10" y="10" width="1180" height="720" rx="14" />
+    <clipPath id="termClip">
+      <rect x="8" y="8" width="1184" height="492" rx="12" />
     </clipPath>
+    <filter id="termShadow" x="-2%" y="-2%" width="104%" height="106%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#000000" flood-opacity="0.22" />
+    </filter>
     <style>
       .mono { font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace; }
-      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
     </style>
   </defs>
 
-  <!-- Outer Dark Terminal Window (crisp in both GitHub Light & Dark mode) -->
-  <rect x="10" y="10" width="1180" height="720" rx="14" fill="#131720" stroke="#30394D" stroke-width="1.5" />
+  <!-- Pure Dark Terminal Window (zero PPT chrome, crisp on GitHub Light & Dark) -->
+  <g filter="url(#termShadow)">
+    <rect x="8" y="8" width="1184" height="492" rx="12" fill="#131720" stroke="#2D3748" stroke-width="1.3" />
+  </g>
 
-  <g clip-path="url(#winClip)">
-    <!-- macOS Title Bar -->
-    <rect x="10" y="10" width="1180" height="40" fill="#1B2130" />
-    <line x1="10" y1="50" x2="1190" y2="50" stroke="#2B3447" stroke-width="1" />
+  <g clip-path="url(#termClip)">
+    <!-- Minimal macOS Title Bar -->
+    <rect x="8" y="8" width="1184" height="34" fill="#1B2130" />
+    <line x1="8" y1="42" x2="1192" y2="42" stroke="#273142" stroke-width="1" />
+    <circle cx="28" cy="25" r="5" fill="#FF5F56" />
+    <circle cx="45" cy="25" r="5" fill="#FFBD2E" />
+    <circle cx="62" cy="25" r="5" fill="#27C93F" />
+    <text x="600" y="29" text-anchor="middle" class="mono" font-size="11.5" font-weight="600" fill="#94A3B8">zsh — handoff-mem v0.3.0</text>
 
-    <!-- Traffic Lights -->
-    <circle cx="34" cy="30" r="6" fill="#FF5F56" />
-    <circle cx="54" cy="30" r="6" fill="#FFBD2E" />
-    <circle cx="74" cy="30" r="6" fill="#27C93F" />
+    <!-- COMMAND 1: status -->
+    <text x="28" y="68" class="mono" font-size="11.4"><tspan fill="#64D2BE" font-weight="700">~/app</tspan><tspan fill="#94A3B8"> </tspan><tspan fill="#C792EA">(main)</tspan><tspan fill="#7AA2F7" font-weight="700"> $ </tspan><tspan fill="#F8FAFC" font-weight="700">handoff-mem status --role coding --harness antigravity --model gemini-4-neon --context-tokens 365200 --turns 19 \</tspan></text>
+    <text x="28" y="88" class="mono" font-size="11.4" xml:space="preserve"><tspan fill="#F8FAFC" font-weight="700">    --last-input-tokens 5200 --last-cache-read-tokens 360000 --idle-sec 42</tspan></text>
 
-    <!-- Title -->
-    <text x="600" y="34" text-anchor="middle" class="mono" font-size="12.5" font-weight="600" fill="#94A3B8">zsh — handoff-mem · 4D Session Sentinel &amp; Gated Handoff</text>
+    <text x="28" y="114" class="mono" font-size="11.4"><tspan fill="#FBBF24" font-weight="700">[YELLOW]</tspan><tspan fill="#64D2BE" font-weight="700"> CODING</tspan><tspan fill="#64748B"> | </tspan><tspan fill="#FDE68A" font-weight="700">Ctx 71.3%</tspan><tspan fill="#CBD5E1"> (146.8K left) </tspan><tspan fill="#93C5FD">[preset]</tspan><tspan fill="#64748B"> | </tspan><tspan fill="#E2E8F0">Cache HIT/UNKNOWN</tspan><tspan fill="#64748B"> | </tspan><tspan fill="#CBD5E1">Compact 0</tspan><tspan fill="#64748B"> | </tspan><tspan fill="#4ADE80" font-weight="700">KEEP</tspan><tspan fill="#94A3B8"> (prepare draft silently)</tspan></text>
+    <text x="28" y="136" class="mono" font-size="11.4"><tspan fill="#94A3B8">Window: </tspan><tspan fill="#E2E8F0">limit=512,000 </tspan><tspan fill="#93C5FD">(source=preset)</tspan><tspan fill="#64748B"> | </tspan><tspan fill="#E2E8F0">remaining=146,800</tspan></text>
+    <text x="28" y="158" class="mono" font-size="11.4"><tspan fill="#94A3B8">Cache: </tspan><tspan fill="#4ADE80">last=HIT</tspan><tspan fill="#64748B"> | </tspan><tspan fill="#FDE68A">forecast=UNKNOWN</tspan><tspan fill="#64748B"> | </tspan><tspan fill="#CBD5E1">idle=42s</tspan></text>
+    <text x="28" y="180" class="mono" font-size="11.4"><tspan fill="#94A3B8">Compaction: </tspan><tspan fill="#CBD5E1">checkpoints=0</tspan><tspan fill="#64748B"> | </tspan><tspan fill="#CBD5E1">full=0</tspan><tspan fill="#64748B"> | </tspan><tspan fill="#CBD5E1">unverified=0</tspan></text>
+    <text x="28" y="202" class="mono" font-size="11.4" xml:space="preserve"><tspan fill="#FBBF24">  * </tspan><tspan fill="#CBD5E1">Context utilization reached YELLOW (71.3% &gt;= 70%, 146.8K remaining, </tspan><tspan fill="#FCA5A5">~70.0K to RED</tspan><tspan fill="#CBD5E1">).</tspan></text>
 
-    <!-- Top-right Pill -->
-    <rect x="996" y="19" width="178" height="22" rx="11" fill="#232C3F" stroke="#374461" stroke-width="1" />
-    <text x="1085" y="33.5" text-anchor="middle" class="mono" font-size="10.5" font-weight="600" fill="#8AB4F8">Stdlib Core · SQLite WAL</text>
+    <line x1="28" y1="221" x2="1172" y2="221" stroke="#1E2738" stroke-width="1" />
 
-    <!-- ================ COMMAND 1: status (verified real YELLOW / COLD_CACHE_OPPORTUNISTIC_HANDOFF) ================ -->
-    <text x="34" y="79" class="mono" font-size="12.2">
-      <tspan fill="#64D2BE" font-weight="700">~/app</tspan>
-      <tspan fill="#94A3B8"> </tspan>
-      <tspan fill="#C792EA">(main)</tspan>
-      <tspan fill="#7AA2F7" font-weight="700"> $ </tspan>
-      <tspan fill="#F8FAFC" font-weight="700">handoff-mem status --role coding --harness claude-code --context-pct 62 --turns 34 --idle-sec 420 --b10-mib 36 --w5-mib 18</tspan>
-    </text>
+    <!-- COMMAND 2: config show -->
+    <text x="28" y="246" class="mono" font-size="11.4"><tspan fill="#64D2BE" font-weight="700">~/app</tspan><tspan fill="#94A3B8"> </tspan><tspan fill="#C792EA">(main)</tspan><tspan fill="#7AA2F7" font-weight="700"> $ </tspan><tspan fill="#F8FAFC" font-weight="700">handoff-mem config show --harness antigravity --model gemini-4-neon</tspan></text>
 
-    <!-- Status Telemetry Card -->
-    <rect x="34" y="95" width="1132" height="202" rx="9" fill="#181E2B" stroke="#2C364A" stroke-width="1.2" />
+    <text x="28" y="272" class="mono" font-size="11.4"><tspan fill="#94A3B8">Effective Policy: </tspan><tspan fill="#64D2BE" font-weight="700">preset=balanced</tspan><tspan fill="#64748B"> | </tspan><tspan fill="#FDE68A">thresholds=70%/85%/95% (hysteresis 5%)</tspan><tspan fill="#64748B"> | </tspan><tspan fill="#CBD5E1">notifications=True</tspan></text>
+    <text x="28" y="294" class="mono" font-size="11.4"><tspan fill="#94A3B8">Role: </tspan><tspan fill="#CBD5E1">unresolved (fallback:unresolved)</tspan><tspan fill="#64748B"> | </tspan><tspan fill="#CBD5E1">Billing: auto</tspan><tspan fill="#64748B"> | </tspan><tspan fill="#93C5FD">Spawn: pin=auto, retire=mark</tspan></text>
 
-    <!-- Card Header -->
-    <text x="50" y="121" class="mono" font-size="12.5" font-weight="700" fill="#E2E8F0">4D SESSION TELEMETRY</text>
-    <text x="236" y="121" class="mono" font-size="12" fill="#94A3B8">Role: </text>
-    <text x="280" y="121" class="mono" font-size="12" font-weight="700" fill="#64D2BE">coding</text>
-    <text x="344" y="121" class="mono" font-size="12" fill="#94A3B8">Harness: </text>
-    <text x="410" y="121" class="mono" font-size="12" font-weight="700" fill="#F4A261">claude-code</text>
-    <text x="1150" y="121" text-anchor="end" class="mono" font-size="11.5" fill="#7D8CA3">Vault: .handoff-mem/memory.sqlite3</text>
-    <line x1="50" y1="133" x2="1150" y2="133" stroke="#293245" stroke-width="1" />
+    <line x1="28" y1="313" x2="1172" y2="313" stroke="#1E2738" stroke-width="1" />
 
-    <!-- 4D Rows -->
-    <!-- Row A -->
-    <text x="50" y="158" class="mono" font-size="13" font-weight="700" fill="#64D2BE">[A]</text>
-    <text x="90" y="158" class="mono" font-size="13" font-weight="700" fill="#64D2BE">Accuracy</text>
-    <text x="206" y="158" class="mono" font-size="13" fill="#FDE68A">Context 62.0% (soft &gt;=58%) · Turns: 34 · Drift: 0 · Compact: 0</text>
-    <rect x="1072" y="143" width="78" height="20" rx="4" fill="#382B14" stroke="#B78328" stroke-width="1" />
-    <text x="1111" y="157" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#FBBF24">YELLOW</text>
+    <!-- COMMAND 3: handoff -->
+    <text x="28" y="338" class="mono" font-size="11.4"><tspan fill="#64D2BE" font-weight="700">~/app</tspan><tspan fill="#94A3B8"> </tspan><tspan fill="#C792EA">(main)</tspan><tspan fill="#7AA2F7" font-weight="700"> $ </tspan><tspan fill="#F8FAFC" font-weight="700">handoff-mem handoff --scope default --task-id refactor-1 --role coding --harness antigravity ... --persist-decisions</tspan></text>
 
-    <!-- Row F -->
-    <text x="50" y="184" class="mono" font-size="13" font-weight="700" fill="#7AA2F7">[F]</text>
-    <text x="90" y="184" class="mono" font-size="13" font-weight="700" fill="#7AA2F7">Flow</text>
-    <text x="206" y="184" class="mono" font-size="13" fill="#CBD5E1">UNLOCKED — current refactor checkpoint ready (Freeze Zone off)</text>
-    <rect x="1072" y="169" width="78" height="20" rx="4" fill="#16352B" stroke="#2D7A5E" stroke-width="1" />
-    <text x="1111" y="183" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#4ADE80">SAFE</text>
+    <text x="28" y="364" class="mono" font-size="11.4"><tspan fill="#4ADE80" font-weight="700">[PUBLISHED]</tspan><tspan fill="#E2E8F0"> ho-refactor-1-1-63533e </tspan><tspan fill="#94A3B8">(rev 1, 42 lines, </tspan><tspan fill="#FBBF24">sha256=de4a961259ba</tspan><tspan fill="#94A3B8">)</tspan></text>
+    <text x="28" y="386" class="mono" font-size="11.2"><tspan fill="#F4A261" font-weight="700">Spawn command: </tspan><tspan fill="#E2E8F0">handoff-mem spawn --snapshot </tspan><tspan fill="#93C5FD">.handoff-mem/hot/default/refactor-1/snapshots/ho-refactor-1-1-63533e.md</tspan><tspan fill="#CBD5E1"> --title "Handoff: refactor-1 (rev 1)"</tspan></text>
+    <text x="28" y="408" class="mono" font-size="11.4" font-weight="700" fill="#86EFAC">Single-Line Pointer Seed:</text>
+    <text x="28" y="430" class="mono" font-size="11.4"><tspan fill="#64D2BE" font-weight="700">[handoff-mem]</tspan><tspan fill="#E2E8F0"> Resume task=refactor-1 role=coding: read </tspan><tspan fill="#93C5FD">.handoff-mem/hot/.../ho-refactor-1-1-63533e.md</tspan><tspan fill="#FBBF24"> (sha256:de4a961259ba)</tspan><tspan fill="#94A3B8">, ...</tspan></text>
 
-    <!-- Row W5 -->
-    <text x="50" y="210" class="mono" font-size="13" font-weight="700" fill="#F4A261">[W5]</text>
-    <text x="90" y="210" class="mono" font-size="13" font-weight="700" fill="#F4A261">Wire Bytes</text>
-    <text x="206" y="210" class="mono" font-size="13" fill="#FDE68A">B10: 36.0 MiB · Avoidable W5: 18.0 MiB · Media Equiv (Me): 0.0</text>
-    <rect x="1072" y="195" width="78" height="20" rx="4" fill="#3B2316" stroke="#C86432" stroke-width="1" />
-    <text x="1111" y="209" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#FB923C">WARN</text>
-
-    <!-- Row C -->
-    <text x="50" y="236" class="mono" font-size="13" font-weight="700" fill="#E9C46A">[C]</text>
-    <text x="90" y="236" class="mono" font-size="13" font-weight="700" fill="#E9C46A">Cache TTL</text>
-    <text x="206" y="236" class="mono" font-size="13" fill="#FDE68A">COLD WINDOW — idle 420s &gt;= 300s TTL (prefix cache likely expired)</text>
-    <rect x="1072" y="221" width="78" height="20" rx="4" fill="#382B14" stroke="#B78328" stroke-width="1" />
-    <text x="1111" y="235" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#FBBF24">COLD</text>
-
-    <!-- Verdict Bar -->
-    <rect x="50" y="252" width="1100" height="32" rx="6" fill="#2B2314" stroke="#9B6E24" stroke-width="1" />
-    <circle cx="68" cy="268" r="5" fill="#FBBF24" />
-    <text x="84" y="272.5" class="mono" font-size="12.2" font-weight="700" fill="#FCD34D">YELLOW · COLD_CACHE_OPPORTUNISTIC_HANDOFF</text>
-    <text x="424" y="272.5" class="mono" font-size="12.2" fill="#E2D5B7">— Action: HANDOFF (minimal cache-break penalty; switch cleanly now)</text>
-
-    <!-- Hint (exact policy.py _format_status_line output) -->
-    <text x="34" y="319" class="mono" font-size="11.8" fill="#8B9BB4">Status line: [YELLOW] CODING | Ctx 62% | Me 0.0 | W5 18.0MiB | Cache COLD (420s) | Compact 0 | HANDOFF (zero-loss cold cache swap)</text>
-
-    <!-- ================ COMMAND 2: real G1-G5 passing handoff command ================ -->
-    <text x="34" y="355" class="mono" font-size="12.2">
-      <tspan fill="#64D2BE" font-weight="700">~/app</tspan>
-      <tspan fill="#94A3B8"> </tspan>
-      <tspan fill="#C792EA">(main)</tspan>
-      <tspan fill="#7AA2F7" font-weight="700"> $ </tspan>
-      <tspan fill="#F8FAFC" font-weight="700">handoff-mem handoff --scope default --task-id refactor-1 --role coding --harness claude-code \</tspan>
-    </text>
-    <text x="52" y="375" class="mono" font-size="12.2" fill="#E2E8F0">--goal "Migrate store" --fact "pytest ok" --decision "SQLite WAL" --locator "src/store.py" --next-step "Add lineage tests" --persist-decisions</text>
-
-    <text x="34" y="401" class="mono" font-size="12.2" fill="#94A3B8">Evaluating G1-G5 Handoff Integrity Gates...</text>
-
-    <!-- G1 - G5 Gates -->
-    <g transform="translate(34, 425)">
-      <rect x="0" y="-14" width="60" height="19" rx="4" fill="#153629" stroke="#2D7A5E" stroke-width="0.9" />
-      <text x="30" y="0" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#4ADE80">PASS</text>
-      <text x="74" y="0" class="mono" font-size="12.8" font-weight="700" fill="#E2E8F0">G1 Identity &amp; Budget</text>
-      <text x="272" y="0" class="mono" font-size="12.2" fill="#94A3B8">42 / 150 lines (2.1 KiB UTF-8) · 0 suspected secrets matched</text>
-
-      <rect x="0" y="10" width="60" height="19" rx="4" fill="#153629" stroke="#2D7A5E" stroke-width="0.9" />
-      <text x="30" y="24" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#4ADE80">PASS</text>
-      <text x="74" y="24" class="mono" font-size="12.8" font-weight="700" fill="#E2E8F0">G2 Decisions &amp; Rules</text>
-      <text x="272" y="24" class="mono" font-size="12.2" fill="#94A3B8">1 locked decision persisted · dead-ends &amp; prohibitions intact</text>
-
-      <rect x="0" y="34" width="60" height="19" rx="4" fill="#153629" stroke="#2D7A5E" stroke-width="0.9" />
-      <text x="30" y="48" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#4ADE80">PASS</text>
-      <text x="74" y="48" class="mono" font-size="12.8" font-weight="700" fill="#E2E8F0">G3 State &amp; Receipts</text>
-      <text x="272" y="48" class="mono" font-size="12.2" fill="#94A3B8">1 live fact recorded · 0 UNKNOWN external ops</text>
-
-      <rect x="0" y="58" width="60" height="19" rx="4" fill="#153629" stroke="#2D7A5E" stroke-width="0.9" />
-      <text x="30" y="72" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#4ADE80">PASS</text>
-      <text x="74" y="72" class="mono" font-size="12.8" font-weight="700" fill="#E2E8F0">G4 Evidence Pointers</text>
-      <text x="272" y="72" class="mono" font-size="12.2" fill="#94A3B8">file locator src/store.py + authority SPEC.md verified</text>
-
-      <rect x="0" y="82" width="60" height="19" rx="4" fill="#153629" stroke="#2D7A5E" stroke-width="0.9" />
-      <text x="30" y="96" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#4ADE80">PASS</text>
-      <text x="74" y="96" class="mono" font-size="12.8" font-weight="700" fill="#E2E8F0">G5 Next Step Locked</text>
-      <text x="272" y="96" class="mono" font-size="12.2" fill="#94A3B8">1 explicit Next Step · ready for single-line pointer takeover</text>
-    </g>
-
-    <!-- Published Summary Card (100% aligned with handoff.py publish + render_pointer_seed) -->
-    <rect x="34" y="532" width="1132" height="168" rx="9" fill="#12231E" stroke="#25634D" stroke-width="1.2" />
-    <text x="50" y="556" class="mono" font-size="12.6" font-weight="700" fill="#4ADE80">PUBLISHED · rev #1 · handoff_id: ho-refactor-1-1-79c1c0</text>
-    <line x1="50" y1="567" x2="1150" y2="567" stroke="#1E4B3B" stroke-width="1" />
-
-    <text x="50" y="588" class="mono" font-size="12" fill="#86EFAC">Hot Brief</text>
-    <text x="182" y="588" class="mono" font-size="12" fill="#4ADE80">:</text>
-    <text x="198" y="588" class="mono" font-size="12" fill="#E2E8F0">.handoff-mem/hot/default/refactor-1/CURRENT.md (42 lines · sha256: 791afec56713)</text>
-
-    <text x="50" y="610" class="mono" font-size="12" fill="#86EFAC">Cold SQLite WAL</text>
-    <text x="182" y="610" class="mono" font-size="12" fill="#4ADE80">:</text>
-    <text x="198" y="610" class="mono" font-size="12" fill="#E2E8F0">handoff_heads updated + 1 locked decision persisted (status='active')</text>
-
-    <text x="50" y="632" class="mono" font-size="12" fill="#86EFAC">Pointer Seed</text>
-    <text x="182" y="632" class="mono" font-size="12" fill="#4ADE80">:</text>
-    <text x="198" y="632" class="mono" font-size="11.2" fill="#E2E8F0">[handoff-mem] Resume task=refactor-1 role=coding: read .handoff-mem/hot/default/refactor-1/snapshots/ho-refactor-1-1-79c1c0.md</text>
-    <text x="198" y="650" class="mono" font-size="11.2" fill="#E2E8F0">(sha256:791afec56713), verify live repo/state before mutating, do not re-propose dead ends, and execute ONLY Next Step: Add lineage tests</text>
-
-    <text x="50" y="680" class="mono" font-size="12" font-weight="700" fill="#4ADE80">Takeover Mode</text>
-    <text x="182" y="680" class="mono" font-size="12" font-weight="700" fill="#4ADE80">:</text>
-    <text x="198" y="680" class="mono" font-size="12" font-weight="700" fill="#BBF7D0">Single-Line Pointer Seed ready · pass --spawn on Antigravity for local loopback window spawn</text>
-
-    <!-- Bottom Prompt -->
-    <text x="34" y="720" class="mono" font-size="12.8">
-      <tspan fill="#64D2BE" font-weight="700">~/app</tspan>
-      <tspan fill="#94A3B8"> </tspan>
-      <tspan fill="#C792EA">(main)</tspan>
-      <tspan fill="#7AA2F7" font-weight="700"> $ </tspan>
-      <tspan fill="#64D2BE">_</tspan>
-    </text>
+    <!-- Bottom Active Prompt -->
+    <text x="28" y="472" class="mono" font-size="11.8"><tspan fill="#64D2BE" font-weight="700">~/app</tspan><tspan fill="#94A3B8"> </tspan><tspan fill="#C792EA">(main)</tspan><tspan fill="#7AA2F7" font-weight="700"> $ </tspan></text>
+    <rect x="135" y="459" width="7.5" height="14" rx="1" fill="#64D2BE" opacity="0.9" />
   </g>
 </svg>
