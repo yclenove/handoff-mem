@@ -125,7 +125,12 @@ def test_antigravity_scan_idle_thermal_and_pinned_takeover(tmp_path: Path, monke
     assert default_antigravity_config_dir(tmp_path) == tmp_path / ".gemini" / "config"
     agy_hooks = generate_antigravity_hooks_config(cli_command=r"C:\Program Files\Python\handoff-mem.exe")
     assert set(agy_hooks["handoff-mem"].keys()) == {"SessionStart", "PreInvocation"}
-    assert '"C:\\Program Files\\Python\\handoff-mem.exe"' in agy_hooks["handoff-mem"]["PreInvocation"][0]["command"]
+    expected_quoted = (
+        '"C:\\Program Files\\Python\\handoff-mem.exe"'
+        if os.name == "nt"
+        else "'C:\\Program Files\\Python\\handoff-mem.exe'"
+    )
+    assert expected_quoted in agy_hooks["handoff-mem"]["PreInvocation"][0]["command"]
     assert "--harness antigravity --event PreInvocation" in agy_hooks["handoff-mem"]["PreInvocation"][0]["command"]
 
 
