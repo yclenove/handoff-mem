@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import glob
-import importlib.resources as importlib_resources
 import json
 import platform
 import sqlite3
@@ -14,18 +13,10 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from handoff_mem import __version__
 from handoff_mem.adapters import (
-    CLAUDE_MCP_ADD_COMMAND,
     build_clipboard_takeover,
     default_brain_dir,
     default_claude_projects_dir,
     default_codex_sessions_dir,
-    generate_antigravity_mcp_config,
-    generate_claude_hooks_config,
-    generate_claude_mcp_config,
-    generate_cline_rule_markdown,
-    generate_codex_config_toml,
-    generate_cursor_rule_mdc,
-    generate_opencode_config,
     scan_antigravity_session,
     scan_claude_session,
     scan_codex_session,
@@ -39,6 +30,19 @@ from handoff_mem.handoff import (
     HandoffInput,
     publish_handoff,
     validate_handoff_markdown_file,
+)
+from handoff_mem.hooks import (
+    DEFAULT_HOOK_COOLDOWN_SEC,
+    DEFAULT_HOOK_MIN_TURN_DELTA,
+    run_hook_from_stdin,
+    run_hook_self_test,
+)
+from handoff_mem.installer import (
+    inspect_harness_installations,
+    install_harnesses,
+    load_bundled_skill_text,
+    run_setup_wizard,
+    uninstall_harnesses,
 )
 from handoff_mem.mcp_server import (
     main as mcp_main,
@@ -85,16 +89,7 @@ def _get_db(args: argparse.Namespace) -> Optional[str]:
 
 def _load_bundled_skill_text() -> Optional[str]:
     """Read bundled SKILL.md from repo root first, falling back to wheel package data."""
-    here = Path(__file__).resolve()
-    for parent in (here.parents[2], here.parents[1], Path.cwd()):
-        cand = parent / "skills" / "handoff-mem" / "SKILL.md"
-        if cand.exists():
-            return cand.read_text(encoding="utf-8")
-    try:
-        pkg_file = importlib_resources.files("handoff_mem").joinpath("data", "SKILL.md")
-        return pkg_file.read_text(encoding="utf-8")
-    except Exception:
-        return None
+    return load_bundled_skill_text()
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
@@ -146,23 +141,24 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 def _cmd_status(args: argparse.Namespace) -> int:
     scan_result = None
+    scan_limit = args.context_limit
     if args.scan_path:
         h = args.harness
         if h == "antigravity":
-            scan_result = scan_antigravity_session(args.scan_path)
+            scan_result = scan_antigravity_session(args.scan_path, context_limit=scan_limit)
         elif h == "claude-code":
-            scan_result = scan_claude_session(args.scan_path)
+            scan_result = scan_claude_session(args.scan_path, context_limit=scan_limit)
         elif h == "codex":
-            scan_result = scan_codex_session(args.scan_path)
+            scan_result = scan_codex_session(args.scan_path, context_limit=scan_limit)
         else:
-            scan_result = scan_antigravity_session(args.scan_path)
+            scan_result = scan_antigravity_session(args.scan_path, context_limit=scan_limit)
     elif args.auto_scan:
         if args.harness == "antigravity":
-            scan_result = scan_latest_antigravity_session()
+            scan_result = scan_latest_antigravity_session(context_limit=scan_limit)
         elif args.harness == "claude-code":
-            scan_result = scan_latest_claude_session()
+            scan_result = scan_latest_claude_session(context_limit=scan_limit)
         elif args.harness == "codex":
-            scan_result = scan_latest_codex_session()
+            scan_result = scan_latest_codex_session(context_limit=scan_limit)
 
     if scan_result is not None:
         metrics = scan_result.to_metrics(
@@ -173,12 +169,15 @@ def _cmd_status(args: argparse.Namespace) -> int:
             cache_ttl_sec=args.cache_ttl,
         )
         # Preserve EVERY explicit CLI governance signal when --auto-scan / --scan-path is used!
-        if args.context_pct is not None:
-            metrics.context_pct = args.context_pct
-        if args.context_tokens is not None:
-            metrics.context_tokens = args.context_tokens
         if args.context_limit is not None:
             metrics.context_limit = args.context_limit
+        if args.context_tokens is not None:
+            metrics.context_tokens = args.context_tokens
+        if args.context_pct is not None:
+            metrics.context_pct = args.context_pct
+        elif args.context_tokens is not None:
+            eff_limit = max(1, int(metrics.context_limit or 200_000))
+            metrics.context_pct = min(100.0, round((float(args.context_tokens) / float(eff_limit)) * 100.0, 2))
         if args.turns is not None:
             metrics.effective_turns = args.turns
         if args.idle_sec is not None:
@@ -682,145 +681,150 @@ def _cmd_slim(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_install(args: argparse.Namespace) -> int:
-    targets = (
-        ["antigravity", "claude-code", "codex", "cursor", "cline", "opencode"]
-        if args.target == "all"
-        else [args.target]
-    )
-    ws_arg = _get_workspace(args) or "."
-    ws = Path(ws_arg).expanduser().resolve()
-    skill_text = _load_bundled_skill_text()
-    actions: List[Dict[str, Any]] = []
+def _cmd_hook(args: argparse.Namespace) -> int:
+    try:
+        rc, out = run_hook_from_stdin(
+            args.harness,
+            event=args.event,
+            role=args.role,
+            workspace=_get_workspace(args),
+            cooldown_sec=args.cooldown_sec,
+            min_turn_delta=args.min_turn_delta,
+            max_chars=args.max_chars,
+            no_cooldown=args.no_cooldown,
+            home_dir=args.home_dir,
+        )
+        # Always emit ASCII-escaped JSON so legacy Windows GBK/cp1252 pipes never raise UnicodeEncodeError
+        sys.stdout.write(json.dumps(out, ensure_ascii=True) + "\n")
+        sys.stdout.flush()
+        return int(rc)
+    except Exception:
+        try:
+            sys.stdout.write("{}\n")
+            sys.stdout.flush()
+        except Exception:
+            pass
+        return 0
 
-    for tgt in targets:
-        if tgt == "antigravity":
-            skill_dst = Path.home() / ".agents" / "skills" / "handoff-mem" / "SKILL.md"
-            if skill_text is not None and (args.force or not skill_dst.exists()):
-                if not args.dry_run:
-                    _write_utf8_lf(skill_dst, skill_text)
-                actions.append({"target": tgt, "action": "install_skill", "path": str(skill_dst)})
-            else:
-                actions.append(
-                    {
-                        "target": tgt,
-                        "action": "skip_existing_skill" if skill_dst.exists() else "skill_source_not_found",
-                        "path": str(skill_dst),
-                    }
-                )
-            actions.append(
-                {
-                    "target": tgt,
-                    "action": "mcp_snippet",
-                    "target_path": "~/.gemini/antigravity/mcp_config.json",
-                    "note": "Zero-intrusion mode: merge snippet into your Antigravity mcp_config.json.",
-                    "snippet": generate_antigravity_mcp_config(),
-                }
-            )
-        elif tgt == "claude-code":
-            actions.append(
-                {
-                    "target": tgt,
-                    "action": "mcp_registration",
-                    "target_path": ".mcp.json (or run CLI: " + CLAUDE_MCP_ADD_COMMAND + ")",
-                    "note": (
-                        "Zero-intrusion mode: register MCP via `claude mcp add` or project .mcp.json "
-                        "(do NOT put mcpServers in ~/.claude/settings.json)."
-                    ),
-                    "cli_command": CLAUDE_MCP_ADD_COMMAND,
-                    "snippet": generate_claude_mcp_config(),
-                }
-            )
-            actions.append(
-                {
-                    "target": tgt,
-                    "action": "hooks_snippet",
-                    "target_path": "~/.claude/settings.json",
-                    "note": "Zero-intrusion mode: merge hooks-only block into ~/.claude/settings.json (never writes CLAUDE.md into subdirs).",
-                    "snippet": generate_claude_hooks_config(),
-                }
-            )
-        elif tgt == "codex":
-            actions.append(
-                {
-                    "target": tgt,
-                    "action": "codex_config_toml",
-                    "target_path": "~/.codex/config.toml (or .codex/config.toml)",
-                    "note": "Zero-intrusion mode: merge into your Codex CLI config.toml to protect the 272K tier.",
-                    "snippet": generate_codex_config_toml(),
-                }
-            )
-        elif tgt == "cursor":
-            rule_path = ws / ".cursor" / "rules" / "handoff-mem.mdc"
-            rule_content = generate_cursor_rule_mdc()
-            if args.force or not rule_path.exists():
-                if not args.dry_run:
-                    _write_utf8_lf(rule_path, rule_content)
-                actions.append(
-                    {
-                        "target": tgt,
-                        "action": "write_cursor_rule",
-                        "path": str(rule_path),
-                        "target_path": str(rule_path),
-                        "snippet": rule_content,
-                    }
-                )
-            else:
-                actions.append(
-                    {
-                        "target": tgt,
-                        "action": "skip_existing",
-                        "path": str(rule_path),
-                        "target_path": str(rule_path),
-                        "snippet": rule_content,
-                    }
-                )
-        elif tgt == "cline":
-            actions.append(
-                {
-                    "target": tgt,
-                    "action": "cline_rules_snippet",
-                    "target_path": ".clinerules/handoff-mem.md",
-                    "note": "Zero-intrusion mode: copy into your Cline custom instructions or .clinerules/.",
-                    "snippet": generate_cline_rule_markdown(),
-                }
-            )
-        elif tgt == "opencode":
-            actions.append(
-                {
-                    "target": tgt,
-                    "action": "opencode_mcp_snippet",
-                    "target_path": "opencode.json",
-                    "note": "Zero-intrusion mode: merge into your opencode.json MCP config.",
-                    "snippet": generate_opencode_config(),
-                }
-            )
+
+def _cmd_setup(args: argparse.Namespace) -> int:
+    ws_arg = _get_workspace(args) or "."
+    result = run_setup_wizard(
+        workspace=ws_arg,
+        home_dir=args.home_dir,
+        target=args.target,
+        role=args.role,
+        yes=args.yes,
+        dry_run=args.dry_run,
+        print_only=args.print_only,
+        uninstall=args.uninstall,
+        force=args.force,
+        install_hooks=(False if args.no_hooks else None),
+        no_project_mcp=args.no_project_mcp,
+        pin_workspace=args.pin_workspace,
+        init_project=(False if args.no_init else None),
+        db_path=_get_db(args),
+        emit_json=args.json,
+    )
+    if args.json:
+        _print_json(result)
+    return 0 if result.get("ok", True) else 1
+
+
+def _cmd_install(args: argparse.Namespace) -> int:
+    ws_arg = _get_workspace(args) or "."
+    # Optional interactive mode on `install --interactive` (strictly non-blocking unless interactive TTY without --yes/flags)
+    if (
+        getattr(args, "interactive", False)
+        and (not getattr(args, "yes", False))
+        and (not args.dry_run)
+        and (not args.print_only)
+        and (not args.uninstall)
+        and (not args.json)
+        and sys.stdin is not None
+        and sys.stdin.isatty()
+    ):
+        result = run_setup_wizard(
+            workspace=ws_arg,
+            home_dir=args.home_dir,
+            target=args.target,
+            role=args.role,
+            yes=False,
+            force=args.force,
+            install_hooks=(False if args.no_hooks else None),
+            no_project_mcp=args.no_project_mcp,
+            pin_workspace=args.pin_workspace,
+            db_path=_get_db(args),
+            interactive=True,
+        )
+        return 0 if result.get("ok", True) else 1
+
+    if args.uninstall:
+        result = uninstall_harnesses(
+            target=args.target,
+            workspace=ws_arg,
+            home_dir=args.home_dir,
+            dry_run=args.dry_run,
+        )
+    else:
+        result = install_harnesses(
+            target=args.target,
+            workspace=ws_arg,
+            home_dir=args.home_dir,
+            role=args.role,
+            dry_run=args.dry_run,
+            print_only=args.print_only,
+            force=args.force,
+            install_hooks=not getattr(args, "no_hooks", False),
+            no_project_mcp=args.no_project_mcp,
+            pin_workspace=args.pin_workspace,
+            db_path=_get_db(args),
+        )
 
     if args.json:
-        _print_json({"dry_run": args.dry_run, "actions": actions})
-    else:
-        print(
-            "[Zero-Intrusion Mode] handoff-mem never modifies your existing global config files "
-            "or injects CLAUDE.md into project subdirectories."
-        )
-        for act in actions:
-            print(f"\n=== [{act['target']}] {act['action']} ===")
-            if "path" in act:
-                prefix = "Would write" if args.dry_run else "Path"
-                print(f"{prefix}: {act['path']}")
-            if "target_path" in act and act.get("target_path") != act.get("path"):
-                print(f"Suggested file: {act['target_path']}")
-            if "note" in act:
-                print(f"Note: {act['note']}")
-            if "snippet" in act:
-                snip = act["snippet"]
-                print("--- Copy-paste snippet ---")
-                if isinstance(snip, (dict, list)):
-                    print(json.dumps(snip, ensure_ascii=False, indent=2))
-                else:
-                    print(str(snip).rstrip())
-                print("--------------------------")
-    return 0
+        _print_json(result)
+        return 0 if result.get("ok", True) else 1
+
+    mode = result.get("mode", "install")
+    print(
+        f"[Safe Merge / Zero-Intrusion Mode | {mode}] "
+        "handoff-mem safely merges ONLY its own keys (with .bak backups & atomic writes), "
+        "never touches your other MCP servers/hooks, and never injects CLAUDE.md into project subdirectories."
+    )
+    resolved = result.get("targets_resolved", [])
+    print(f"Resolved targets ({args.target}): {', '.join(resolved) if resolved else '(none detected)'}")
+    if "cli_command" in result:
+        print(f"Resolved CLI: {result['cli_command']} | MCP: {result['mcp_command']}")
+    for warn in result.get("warnings") or []:
+        print(f"[WARN] {warn}")
+
+    if not result["actions"]:
+        print("No local harnesses detected. Specify --target all or --target <harness> explicitly.")
+        return 0
+
+    show_snippets = bool(args.dry_run or args.print_only)
+    for act in result["actions"]:
+        status = act.get("status", "ok")
+        print(f"\n=== [{act['target']}] {act['action']} ({status}) ===")
+        if "path" in act:
+            print(f"Path: {act['path']}")
+        elif "target_path" in act:
+            print(f"Target: {act['target_path']}")
+        if "backup_path" in act:
+            print(f"Backup: {act['backup_path']}")
+        if "note" in act:
+            print(f"Note: {act['note']}")
+        if "error" in act:
+            print(f"Error: {act['error']}")
+        if show_snippets and "snippet" in act and act["snippet"]:
+            snip = act["snippet"]
+            print("--- Config snippet ---")
+            if isinstance(snip, (dict, list)):
+                print(json.dumps(snip, ensure_ascii=False, indent=2))
+            else:
+                print(str(snip).rstrip())
+            print("----------------------")
+    return 0 if result.get("ok", True) else 1
 
 
 def _cmd_mcp(args: argparse.Namespace) -> int:
@@ -835,7 +839,8 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
-    db_path, hot_dir = resolve_default_paths(workspace=_get_workspace(args), db=_get_db(args))
+    ws_arg = _get_workspace(args)
+    db_path, hot_dir = resolve_default_paths(workspace=ws_arg, db=_get_db(args))
     fts5_ok = True
     try:
         c = sqlite3.connect(":memory:")
@@ -857,13 +862,18 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         with ColdDB(db_path) as db:
             db_report = db.verify_integrity().to_dict()
 
+    home_arg = getattr(args, "home_dir", None)
     harnesses_detected = {
-        "antigravity": default_brain_dir().exists(),
-        "claude-code": default_claude_projects_dir().exists(),
-        "codex": default_codex_sessions_dir().exists(),
+        "antigravity": default_brain_dir(home_arg).exists(),
+        "claude-code": default_claude_projects_dir(home_arg).exists(),
+        "codex": default_codex_sessions_dir(home_arg).exists(),
     }
+    harness_installations = inspect_harness_installations(home_dir=home_arg, workspace=ws_arg)
+    hook_self_test: Optional[Dict[str, Any]] = None
+    if getattr(args, "test_hook", False):
+        hook_self_test = run_hook_self_test()
 
-    report = {
+    report: Dict[str, Any] = {
         "version": __version__,
         "python": platform.python_version(),
         "sqlite": sqlite3.sqlite_version,
@@ -874,11 +884,18 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "db_integrity": db_report,
         "hot_dir": str(hot_dir),
         "harnesses_detected": harnesses_detected,
+        "harness_installations": harness_installations,
         "roles_available": sorted(ROLE_POLICIES.keys()),
         "harness_presets": sorted(HARNESS_PRESETS.keys()),
     }
+    if hook_self_test is not None:
+        report["hook_self_test"] = hook_self_test
 
-    ok = fts5_ok and (db_report is None or bool(db_report.get("ok")))
+    ok = (
+        fts5_ok
+        and (db_report is None or bool(db_report.get("ok")))
+        and (hook_self_test is None or bool(hook_self_test.get("passed")))
+    )
     if args.json:
         _print_json(report)
     else:
@@ -888,7 +905,15 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         print(f"  Cold DB: {db_path} (exists={db_path.exists()})")
         if db_report is not None:
             print(f"  Cold DB integrity: {'OK' if db_report['ok'] else 'FAIL'} {db_report['stats']}")
-        print(f"  Detected harnesses: {harnesses_detected}")
+        print("  Harness integrations (detected / skill-or-rule / MCP / Hooks):")
+        for hname, st in harness_installations.items():
+            skill_flag = st.get("skill_installed", st.get("rule_installed", False))
+            print(
+                f"    - {hname}: detected={st['detected']} | skill/rule={skill_flag} | "
+                f"mcp={st['mcp_configured']} | hooks={st['hooks_configured']}"
+            )
+        if hook_self_test is not None:
+            print(f"  Hook self-test: {'PASS' if hook_self_test['passed'] else 'FAIL'} {hook_self_test['checks']}")
     return 0 if ok else 1
 
 
@@ -1068,15 +1093,73 @@ def build_parser() -> argparse.ArgumentParser:
     p_sl.add_argument("--json", action="store_true")
     p_sl.set_defaults(func=_cmd_slim)
 
+    # hook
+    p_hk = sub.add_parser("hook", parents=[common_parser], help="Cross-harness fail-open sentinel & SessionStart hook entrypoint")
+    p_hk.add_argument(
+        "--harness",
+        required=True,
+        choices=["antigravity", "claude-code", "cursor", "codex"],
+    )
+    p_hk.add_argument(
+        "--event",
+        default="auto",
+        choices=["auto", "SessionStart", "PreInvocation", "PostInvocation", "PreCompact", "Stop", "stop"],
+    )
+    p_hk.add_argument(
+        "--role",
+        default="auto",
+        choices=["auto", "coding", "orchestrator", "visual", "writing", "ops", "critic"],
+    )
+    p_hk.add_argument("--cooldown-sec", type=int, default=DEFAULT_HOOK_COOLDOWN_SEC)
+    p_hk.add_argument("--min-turn-delta", type=int, default=DEFAULT_HOOK_MIN_TURN_DELTA)
+    p_hk.add_argument("--max-chars", type=int, default=None)
+    p_hk.add_argument("--no-cooldown", action="store_true", help="Bypass cooldown suppression (for testing)")
+    p_hk.add_argument("--home-dir", default=None, help="Override home directory (primarily for isolated testing)")
+    p_hk.set_defaults(func=_cmd_hook)
+
+    # setup (human-friendly interactive wizard + non-blocking AI `--yes` one-shot)
+    p_set = sub.add_parser(
+        "setup",
+        parents=[common_parser],
+        help="Guided interactive setup for humans, or one-shot non-blocking `--yes` setup for AI/CI",
+    )
+    p_set.add_argument(
+        "--target",
+        default="auto",
+        help="Target harness(es): auto | all | antigravity | claude-code | codex | cursor | cline | opencode | comma-separated",
+    )
+    p_set.add_argument("--role", default="auto", help="Default role embedded into generated hook commands (default: auto)")
+    p_set.add_argument("-y", "--yes", action="store_true", help="Non-interactive mode (accept defaults without prompting; safe for AI/CI)")
+    p_set.add_argument("--no-hooks", action="store_true", help="Install Skill + MCP only; skip automatic handoff reminder hooks")
+    p_set.add_argument("--no-init", action="store_true", help="Skip initializing .handoff-mem/ cold vault in current workspace")
+    p_set.add_argument("--dry-run", action="store_true", help="Preview changes without writing files (non-interactive)")
+    p_set.add_argument("--print-only", action="store_true", help="Print config snippets only without reading/writing files")
+    p_set.add_argument("--uninstall", action="store_true", help="Safely remove only handoff-mem entries & files")
+    p_set.add_argument("--no-project-mcp", action="store_true", help="For Claude Code: print CLI command instead of merging project .mcp.json")
+    p_set.add_argument("--pin-workspace", action="store_true", help="Pin --workspace into global MCP & hook configs")
+    p_set.add_argument("--home-dir", default=None, help="Override user home directory (for isolated testing)")
+    p_set.add_argument("--force", action="store_true", help="Overwrite existing handoff-mem SKILL.md / rule / config.json files")
+    p_set.add_argument("--json", action="store_true")
+    p_set.set_defaults(func=_cmd_setup)
+
     # install
-    p_in = sub.add_parser("install", parents=[common_parser], help="Zero-intrusion install / config snippets for harnesses")
+    p_in = sub.add_parser("install", parents=[common_parser], help="Safe auto-merge installer / uninstaller for AI coding harnesses")
     p_in.add_argument(
         "--target",
-        default="all",
-        choices=["all", "antigravity", "claude-code", "codex", "cursor", "cline", "opencode"],
+        default="auto",
+        choices=["auto", "all", "antigravity", "claude-code", "codex", "cursor", "cline", "opencode"],
     )
-    p_in.add_argument("--dry-run", action="store_true")
-    p_in.add_argument("--force", action="store_true")
+    p_in.add_argument("--role", default="auto", help="Default role embedded into generated hook commands (default: auto)")
+    p_in.add_argument("-i", "--interactive", action="store_true", help="Launch interactive guided setup wizard when attached to a TTY")
+    p_in.add_argument("-y", "--yes", action="store_true", help="Explicitly force non-interactive mode (safe for AI/CI)")
+    p_in.add_argument("--no-hooks", action="store_true", help="Install Skill + MCP only; skip automatic handoff reminder hooks")
+    p_in.add_argument("--dry-run", action="store_true", help="Preview file changes without writing")
+    p_in.add_argument("--print-only", action="store_true", help="Print config snippets only without reading/writing files")
+    p_in.add_argument("--uninstall", action="store_true", help="Safely remove only handoff-mem entries & files")
+    p_in.add_argument("--no-project-mcp", action="store_true", help="For Claude Code: print CLI command instead of merging project .mcp.json")
+    p_in.add_argument("--pin-workspace", action="store_true", help="Pin --workspace into global MCP & hook configs (default: dynamic per-project)")
+    p_in.add_argument("--home-dir", default=None, help="Override user home directory (for isolated testing)")
+    p_in.add_argument("--force", action="store_true", help="Overwrite existing handoff-mem SKILL.md / rule files")
     p_in.add_argument("--json", action="store_true")
     p_in.set_defaults(func=_cmd_install)
 
@@ -1085,7 +1168,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.set_defaults(func=_cmd_mcp)
 
     # doctor
-    p_doc = sub.add_parser("doctor", parents=[common_parser], help="Run environment, SQLite FTS5, and cold vault diagnostics")
+    p_doc = sub.add_parser("doctor", parents=[common_parser], help="Run environment, SQLite FTS5, harness integration, and hook diagnostics")
+    p_doc.add_argument("--test-hook", action="store_true", help="Run isolated synthetic hook protocol self-test (Antigravity + Claude Code)")
+    p_doc.add_argument("--home-dir", default=None, help="Override user home directory (for isolated testing)")
     p_doc.add_argument("--json", action="store_true")
     p_doc.set_defaults(func=_cmd_doctor)
 

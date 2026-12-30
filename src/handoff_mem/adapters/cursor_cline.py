@@ -1,9 +1,11 @@
-"""Adapters for Cursor (.cursor/rules/handoff-mem.mdc), Cline, OpenCode, and clipboard handoff."""
+"""Adapters for Cursor (.cursor/rules/handoff-mem.mdc, mcp.json, hooks.json), Cline, OpenCode, and clipboard handoff."""
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, List, Optional, Union
+
+from handoff_mem.adapters.base import format_hook_command
 
 
 def generate_cursor_rule_mdc() -> str:
@@ -26,6 +28,52 @@ alwaysApply: true
 """
 
 
+def generate_cursor_mcp_config(
+    *,
+    mcp_command: str = "handoff-mem-mcp",
+    db_path: Optional[str] = None,
+    workspace: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Generate .cursor/mcp.json server entry for Cursor."""
+    args: List[str] = []
+    if workspace:
+        args.extend(["--workspace", str(workspace)])
+    if db_path:
+        args.extend(["--db", str(db_path)])
+    return {
+        "mcpServers": {
+            "handoff-mem": {
+                "command": mcp_command,
+                "args": args,
+            }
+        }
+    }
+
+
+def generate_cursor_hooks_config(
+    *,
+    cli_command: str = "handoff-mem",
+    role: str = "auto",
+    workspace: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Generate official Cursor .cursor/hooks.json config (`version: 1`, `hooks.stop`)."""
+    ws_args = ["--workspace", str(workspace)] if workspace else []
+    stop_cmd = format_hook_command(
+        cli_command,
+        ["hook", "--harness", "cursor", "--event", "stop", "--role", role] + ws_args,
+    )
+    return {
+        "version": 1,
+        "hooks": {
+            "stop": [
+                {
+                    "command": stop_cmd,
+                }
+            ]
+        },
+    }
+
+
 def generate_cline_rule_markdown() -> str:
     """Generate Cline / OpenCode rule prompt snippet."""
     return """# handoff-mem Governance Rules (Cline / OpenCode)
@@ -38,11 +86,18 @@ def generate_cline_rule_markdown() -> str:
 """
 
 
-def generate_opencode_config(db_path: Optional[str] = None) -> Dict[str, Any]:
+def generate_opencode_config(
+    db_path: Optional[str] = None,
+    *,
+    mcp_command: str = "handoff-mem-mcp",
+    workspace: Optional[str] = None,
+) -> Dict[str, Any]:
     """Generate OpenCode MCP server configuration snippet."""
-    cmd = ["handoff-mem-mcp"]
+    cmd = [mcp_command]
+    if workspace:
+        cmd.extend(["--workspace", str(workspace)])
     if db_path:
-        cmd.extend(["--db", db_path])
+        cmd.extend(["--db", str(db_path)])
     return {
         "mcp": {
             "handoff-mem": {

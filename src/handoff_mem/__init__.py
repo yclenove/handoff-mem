@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from handoff_mem.cold_db import ColdDB, IntegrityReport, LedgerItem
 from handoff_mem.handoff import (
@@ -17,6 +17,17 @@ from handoff_mem.handoff import (
     render_preference_card,
     repair_current,
     validate_handoff,
+)
+from handoff_mem.hooks import run_hook_event, run_hook_from_stdin, run_hook_self_test
+from handoff_mem.installer import (
+    detect_installed_harnesses,
+    ensure_gitignore_entry,
+    init_workspace_cold_vault,
+    inspect_harness_installations,
+    install_harnesses,
+    resolve_binary_paths,
+    run_setup_wizard,
+    uninstall_harnesses,
 )
 from handoff_mem.media_diet import (
     ContactSheetResult,
@@ -71,11 +82,16 @@ __all__ = [
     "SessionMetrics",
     "W5Simulation",
     "Zone",
+    "detect_installed_harnesses",
+    "ensure_gitignore_entry",
     "evaluate_compact_guard",
     "evaluate_session",
     "fit_receipts_to_budget",
     "get_harness_preset",
     "get_role_policy",
+    "init_workspace_cold_vault",
+    "inspect_harness_installations",
+    "install_harnesses",
     "pack_contact_sheet",
     "publish_handoff",
     "render_bootstrap_prompt",
@@ -83,9 +99,15 @@ __all__ = [
     "render_pointer_seed",
     "render_preference_card",
     "repair_current",
+    "resolve_binary_paths",
     "resolve_role_name",
+    "run_hook_event",
+    "run_hook_from_stdin",
+    "run_hook_self_test",
+    "run_setup_wizard",
     "search_receipts",
     "simulate_w5",
+    "uninstall_harnesses",
     "validate_handoff",
     "zoom_receipt",
 ]

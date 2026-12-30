@@ -10,15 +10,16 @@ description: Cache-aware, multimodal-diet session governance, state-machine cold
 ## When to Trigger
 
 - The user asks to check session health, whether to `/compact`, or whether to open a fresh window (`handoff`, `换窗`, `交接`, `瘦身`, `context full`, `prompt cache`).
+- The automatic `handoff-mem hook` sentinel injects a `[handoff-mem]` notice at `PreInvocation` / `Stop` / `PreCompact` when a session hits `RED` or cold-cache `HANDOFF`. Always finish answering the user's current request first, then add a concise 1–2 sentence notice offering `handoff_create`.
 - Returning to an active task after an idle break (`idle_sec >= cache_ttl_sec`), where the prefix cache has likely expired and an opportunistic handoff minimizes extra cache-write cost.
 - Reviewing multiple screenshots, video frames, or audio clips where inline Base64 replay drives `W5` wire bytes up even while Token% looks small.
 - Recording a binding decision, marking a rejected `[DEAD_END / 禁区]`, superseding an outdated decision, or verifying verbatim quotes from past transcripts (`@receipt:<harness>:<session>:L<line>`).
 
 ## Four-Dimensional Governance Rules
 
-1. **Accuracy Decay (`A`)**: Watch context utilization (`U`), effective turns (`N`), 3-step projected utilization (`U3`), unresolved fact drift (`D`), and dynamic state freshness.
+1. **Accuracy Decay (`A`)**: Watch exact/estimated context utilization (`U`), effective post-compact turns (`N`), 3-step projected utilization (`U3`), consecutive compacts (`CHECKPOINT` / `compact_boundary`), unresolved fact drift (`D`), and dynamic state freshness.
 2. **Freeze Zone (`F`)**: Never cut mid-refactor, mid-paragraph, or while an external production operation has `UNKNOWN` status. In `RED + Freeze`, enter `WAIT_SAFE`: stop starting new atoms, save a recoverable checkpoint, then hand off.
-3. **Avoidable Wire Payload (`W5`)**: Distinguish Token% from network bytes. Apply verified Harness capability weights (`file_ref=0.125`, `preprocessed=0.5`, `raw_inline=1.0`). Pack multi-image reviews into one numbered lossy WebP Q80 / JPEG contact sheet via `handoff-mem slim` (anonymous `#01` labels by default to avoid filename leakage).
+3. **Avoidable Wire Payload (`W5`)**: Distinguish Token% from network bytes. Exclude pre-CHECKPOINT archived media and `.system_generated/{steps,logs}` / `scratch/` caches from active `W5`. Apply verified Harness capability weights (`file_ref=0.125`, `preprocessed=0.5`, `raw_inline=1.0`). Pack multi-image reviews into one numbered lossy WebP Q80 / JPEG contact sheet via `handoff-mem slim` (anonymous `#01` labels by default to avoid filename leakage).
 4. **Prompt Cache Thermal Window (`0 / 300 / 360s` built-in TTL, configurable)**:
    - **WARM (`idle_sec < TTL`) + YELLOW**: Hold the window while healthy to avoid breaking an active prefix cache.
    - **COLD (`idle_sec >= TTL`) + Context >= Soft Threshold**: Prefix cache has likely expired, making an opportunistic `HANDOFF` low-cost.
@@ -56,6 +57,25 @@ Never run `/compact` unless ALL 8 checks pass AND telemetry is complete (`requir
 5. `receipt_search` — Zero-LLM live search across local JSONL transcripts returning `@receipt:<harness>:<session>:L<line>` citations with budget-capped output.
 6. `handoff_create` — Validate G1–G5 gates (`<= 150` lines, decisions, facts/state, file locators, unique next step, best-effort secret scan), publish immutable snapshot + cold DB record + `CURRENT.md`, and emit the 10s preference card + single-line pointer seed.
 
+## Automatic Sentinel Hooks & One-Click Setup (v0.2.0)
+
+- **Human Guided Setup & AI Non-Blocking One-Shot Setup**:
+  ```bash
+  handoff-mem setup                          # interactive guided wizard for humans (detects harnesses, init + .gitignore, optional hooks, preview)
+  handoff-mem setup --yes                    # non-blocking one-shot for AI agents / CI (init + .gitignore + install + doctor --test-hook)
+  handoff-mem install --target auto          # auto-detects local Antigravity / Claude Code / Codex / Cursor / Cline / OpenCode
+  handoff-mem install --target auto --no-hooks
+  handoff-mem install --target auto --dry-run
+  handoff-mem install --target auto --uninstall
+  ```
+- **Fail-Open Cross-Harness Sentinel (`handoff-mem hook`)**:
+  - `SessionStart`: wakes up top 5 active decisions & `[DEAD_END]` red lines (only if `.handoff-mem/memory.sqlite3` already exists).
+  - `PreInvocation` / `Stop` / `PreCompact`: scans exact token usage (`PLANNER_RESPONSE`, `message.usage`, `token_usage_record`) and compact counts (`CHECKPOINT`, `compact_boundary`), stays silent in `GREEN` / warm `KEEP`, suppresses subagents & stop-hook loops, and applies cooldown deduplication (`900s` / `5` turns).
+- **End-to-End Diagnostics**:
+  ```bash
+  handoff-mem doctor --test-hook
+  ```
+
 ## CLI Quick Reference
 
 All commands below pass exit code `0` on a fresh workspace:
@@ -73,7 +93,7 @@ handoff-mem handoff --scope core --task-id refactor-1 --role coding --harness cl
   --locator "src/session/store.py" \
   --next-step "Add unit tests for supersession lineage" \
   --persist-decisions --clipboard-text
-handoff-mem doctor
+handoff-mem doctor --test-hook
 ```
 
 Prerequisite-dependent examples:
@@ -96,5 +116,5 @@ handoff-mem handoff ... --harness antigravity --spawn
 ## Hygiene Guarantees
 
 - Pure Python 3.9+ stdlib core (`dependencies = []`) with no standalone background daemon; SQLite runs in WAL mode (`-wal`/`-shm` sidecars exist during active writes).
-- Never writes `CLAUDE.md` into user project subdirectories; add `.handoff-mem/` to `.gitignore` to prevent committing local task state.
+- Safe-merge installer always creates `.bak.<timestamp>` backups, writes atomically (`tmp + fsync + os.replace`), preserves all existing MCP servers/hooks/Codex `notify`, and never writes `CLAUDE.md` into user project subdirectories or `mcpServers` into `~/.claude/settings.json`.
 - Best-effort credential pattern scanning helps block suspected secrets, but **never place credentials, API keys, or private tokens in handoffs or cold memory** — always review generated content before sharing it with a model or another person.

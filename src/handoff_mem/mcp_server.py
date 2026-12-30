@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, List, Optional, Tuple, Union
 
+from handoff_mem import __version__
 from handoff_mem.adapters.antigravity import create_pinned_handoff_conversation
 from handoff_mem.cold_db import VALID_KINDS, ColdDB
 from handoff_mem.handoff import HandoffGateError, HandoffInput, publish_handoff
@@ -21,7 +22,7 @@ SUPPORTED_PROTOCOL_VERSIONS: Tuple[str, ...] = ("2024-11-05",)
 PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[-1]
 MAX_FRAME_BYTES = 4 * 1024 * 1024  # 4 MiB hard cap per incoming JSON-RPC frame
 SERVER_NAME = "handoff-mem"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = __version__
 
 _SESSION_INT_FIELDS = {
     "effective_turns",

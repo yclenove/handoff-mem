@@ -52,84 +52,172 @@ AI 编程 Agent 的本地会话交接与状态机记忆工具。纯 Python 标�
 
 操作只有三步：**新开空白窗口 → 粘贴这一行 → 回车**。新窗口里的 AI 会自己读这份交接快照、校验 `sha256` 和代码库现状、按需调 `memory_search` 查冷记忆，然后直接执行唯一的下一步。
 
+### 后台自动提醒哨兵（平时 0 打扰，真该换窗才弹 1 行）
+
+装好后不只靠你主动开口，原生 `handoff-mem hook` 哨兵也会在后台静默守望：
+
+- **绿灯与热缓存期 0 打扰**：严格 fail-open（任何正常状态或异常都返回 `{}`、退出码 `0`），绝不卡断对话。
+- **跨红线或进冷窗才温和提醒**：只有真正连续多次压缩、上下文/多图载荷触红，或离开超过缓存冷窗时，才在回复末尾附 1 句温和提示，询问是否调 `handoff_create` 交接；自动跳过子代理与停止钩子死循环，并自带 **15 分钟（900 秒）或 5 轮冷却**（除非区色升级或压缩次数增加），绝不刷屏。
+- **新窗自动唤醒冷记忆**：`SessionStart` 在新对话启动时自动拉出当前项目冷库里的活跃拍板与 `[DEAD_END / 禁区]` 红线（未初始化的项目静默跳过，不乱建空库）。
+
 ---
 
 ## 2 分钟装好
 
-核心引擎、SQLite WAL + FTS5 冷库、G1–G5 交接门禁和 stdio MCP 服务端**不声明任何强制第三方依赖**（要求 Python 3.9+ 且内置 SQLite 支持 FTS5）；加上可选依赖 `[media]`（`Pillow`）即可本地拼接触表。
+核心引擎、SQLite WAL + FTS5 冷库、G1–G5 交接门禁、自动哨兵 Hook 与 stdio MCP 服务端**不声明任何强制第三方依赖**（要求 Python 3.9+ 且内置 SQLite 支持 FTS5）；加上可选依赖 `[media]`（`Pillow`）即可本地拼接触表。
 
-### 第 1 步：装包、自检、初始化项目
+### 方式 A：让 AI 帮你装（最省心）
 
-> PyPI 发行版稍后发布，目前直接从 GitHub 安装：
+把下面这段直接复制发给 **Claude Code / Antigravity / Cursor / Codex**，AI 会走非阻塞的 `--yes` 链路自己装好、初始化并汇报结果：
+
+```text
+请帮我把 https://github.com/yclenove/handoff-mem 安装到本机和当前项目：
+1. 在独立虚拟环境中安装 handoff-mem[media]（或运行仓库的 install.sh --yes / install.ps1 -Yes）；
+2. 在当前项目运行 handoff-mem setup --yes（自动初始化 .handoff-mem/、写入 .gitignore、按本机已装 AI 工具安全合并 MCP + 自动提醒 Hook + Skill，并跑 doctor --test-hook 验证）；
+3. 完成后告诉我哪些工具已点亮、是否需要重启客户端。
+```
+
+### 方式 B：自己一键装（一行命令，独立 venv + 交互向导）
 
 **macOS / Linux（Bash / Zsh）：**
 
 ```bash
-# 方式 A：一行直接装进当前 Python / venv
+curl -fsSL https://raw.githubusercontent.com/yclenove/handoff-mem/main/install.sh | bash
+```
+
+**Windows（PowerShell 5.1+）：**
+
+```powershell
+irm https://raw.githubusercontent.com/yclenove/handoff-mem/main/install.ps1 | iex
+```
+
+这行命令会自动完成两件事：
+
+1. **自动建隔离虚拟环境**：macOS / Linux 装在 `~/.handoff-mem/venv`（并软链到 `~/.local/bin`），Windows 装在 `%LOCALAPPDATA%\handoff-mem\venv`，不污染系统 Python、不踩 PEP 668 坑；如果本机缺 Pillow 编译环境，自动平滑降级安装纯标准库核心。
+2. **自动弹出 `handoff-mem setup` 交互向导**：自动识别并预勾选本机已装的 AI 工具、让你选择是否开启后台自动提醒 Hook、写入前列出改动清单并自动做 `.bak.<时间戳>` 备份（绝不动你原有的其他 MCP、Hooks、Codex `notify`/plugins，也绝不往代码子目录写 `CLAUDE.md`），一路回车 3 秒装完并自动跑 `doctor --test-hook` 验收。
+
+需要无人值守、换新项目重新勾选、只装 MCP 或一键摘除时：
+
+```bash
+# 无人值守非交互装（CI / AI 子进程自动回落 --yes，绝不卡住）
+curl -fsSL https://raw.githubusercontent.com/yclenove/handoff-mem/main/install.sh | bash -s -- --yes
+# Windows PowerShell 无交互：$env:HANDOFF_MEM_YES='1'; irm https://raw.githubusercontent.com/yclenove/handoff-mem/main/install.ps1 | iex
+
+# 装好后随时在任意新项目运行向导，或预览 / 关 Hook / 一键无损卸载
+handoff-mem setup                              # 交互式向导（换新项目或调整勾选）
+handoff-mem install --target auto --dry-run    # 仅预览改动，不落盘
+handoff-mem install --target auto --no-hooks   # 只装 Skill + MCP，不挂自动提醒 Hook
+handoff-mem install --target auto --uninstall  # 一键无损摘除 handoff-mem 条目，保留你其余配置
+```
+
+*(全局 Hook 默认从 stdin 动态识别当前项目目录，换仓不用重装；若要锁定单一仓库可加 `--pin-workspace`。)*
+
+### 重启并 3 秒验收
+
+装完重启客户端，新开一个对话，发这一句：
+
+```text
+帮我用 handoff-mem 检查一下当前会话状态，并搜一下冷库里有没有历史记录。
+```
+
+看到 AI 自动调起 `session_status` 和 `memory_search` 并返回结构化结果（刚初始化冷库为空时 `count: 0` 正常），即全部就绪。
+
+### 方式 C：手动 `pip` 安装与 6 客户端配置参考
+
+> 更习惯自己管理虚拟环境或手写配置文件？按需展开下面折叠项即可（也可运行 `handoff-mem install --target <工具名> --print-only` 打印带当前绝对路径的片段）。若在 `.venv` 中手动配 MCP，请用 `command -v handoff-mem-mcp`（PowerShell：`(Get-Command handoff-mem-mcp).Source`）替换片段里的 `"handoff-mem-mcp"`。
+
+<details>
+<summary><strong>手动 pip / 源码开发安装（Bash &amp; PowerShell）</strong></summary>
+
+> PyPI 发行版稍后发布，当前从 GitHub 安装：
+
+**macOS / Linux（Bash / Zsh）：**
+
+```bash
+# 方式 1：一行直接装进当前 Python / venv
 pip install "handoff-mem[media] @ git+https://github.com/yclenove/handoff-mem.git"
 
-# 方式 B：克隆源码并在独立 venv 中以开发模式安装
+# 方式 2：克隆源码并在独立 venv 中以开发模式安装
 git clone https://github.com/yclenove/handoff-mem.git && cd handoff-mem
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[media]"
 
-# 检查 Python / SQLite FTS5 / Pillow 是否就绪
-handoff-mem doctor
-
-# 切到你的业务项目根目录初始化本地状态目录（建议把 .handoff-mem/ 加入 .gitignore）
+# 切到业务项目根目录运行交互向导（或用 --yes 非交互完成）
 cd /path/to/your-project
-handoff-mem init
-echo ".handoff-mem/" >> .gitignore
+handoff-mem setup
 ```
 
 **Windows（PowerShell）：**
 
 ```powershell
-# 方式 A：一行直接装进当前 Python / venv
+# 方式 1：一行直接装进当前 Python / venv
 pip install "handoff-mem[media] @ git+https://github.com/yclenove/handoff-mem.git"
 
-# 方式 B：克隆源码并在独立 venv 中以开发模式安装
+# 方式 2：克隆源码并在独立 venv 中以开发模式安装
 git clone https://github.com/yclenove/handoff-mem.git; Set-Location handoff-mem
 python -m venv .venv; .\.venv\Scripts\Activate.ps1
 pip install -e ".[media]"
 
-# 检查环境，然后切到你的项目根目录初始化
-handoff-mem doctor
+# 切到业务项目根目录运行交互向导（或用 --yes 非交互完成）
 Set-Location D:\path\to\your-project
-handoff-mem init
-Add-Content .gitignore ".handoff-mem/"
+handoff-mem setup
 ```
 
-### 第 2 步：拿 `handoff-mem-mcp` 绝对路径（虚拟环境必看）
+*(也可以只运行 `handoff-mem init` + `handoff-mem install --target auto` + `handoff-mem doctor --test-hook`，或使用本地仓库里的 `./install.sh` / `.\install.ps1`。)*
 
-如果你装在 `.venv` 里，图形客户端（Cursor、Antigravity、Cline 等）往往找不到终端里的 `PATH`。激活虚拟环境后跑下面这行，把输出出来的**完整路径**填进第 3 步的 `command` 里最稳：
+</details>
 
-```bash
-# macOS / Linux
-command -v handoff-mem-mcp
-```
+<details>
+<summary><strong>Antigravity（~/.gemini/config/mcp_config.json + hooks.json + Skill）</strong></summary>
 
-```powershell
-# Windows PowerShell
-(Get-Command handoff-mem-mcp).Source
-```
+自动安装写入：`~/.agents/skills/handoff-mem/SKILL.md`、`~/.gemini/config/mcp_config.json`、`~/.gemini/config/hooks.json`。
 
-*(如果全局安装且已在系统 `PATH` 里，直接写 `"handoff-mem-mcp"` 即可。若客户端启动 MCP 时默认工作目录不在项目根目录，也可以在 `args` 里显式传 `["--workspace", "/path/to/your-project"]` 或 `["--db", "/path/to/memory.sqlite3"]`。)*
+1. 合并进 `~/.gemini/config/mcp_config.json`：
+   ```json
+   {
+     "mcpServers": {
+       "handoff-mem": {
+         "command": "handoff-mem-mcp",
+         "args": []
+       }
+     }
+   }
+   ```
+2. 合并进 `~/.gemini/config/hooks.json`（`SessionStart` 唤醒冷记忆 + `PreInvocation` 4D 自动哨兵）：
+   ```json
+   {
+     "handoff-mem": {
+       "SessionStart": [
+         {
+           "type": "command",
+           "command": "handoff-mem hook --harness antigravity --event SessionStart --role auto",
+           "timeout": 10
+         }
+       ],
+       "PreInvocation": [
+         {
+           "type": "command",
+           "command": "handoff-mem hook --harness antigravity --event PreInvocation --role auto",
+           "timeout": 10
+         }
+       ]
+     }
+   }
+   ```
+   *(支持精确读取 `PLANNER_RESPONSE` Token 与 `CHECKPOINT` 压缩计数；仅当本机显式配置了回环环境变量 `ANTIGRAVITY_LS_ADDRESS` 与 `ANTIGRAVITY_CSRF_TOKEN` 且传入 `--spawn` 时才会尝试自动拉起新窗，否则自动退回输出 1 行接棒口令。)*
 
-### 第 3 步：按你的客户端照抄配置
+</details>
 
-> **零侵入约定**：`handoff-mem install --target <harness>` 只会为 Antigravity 装 `SKILL.md`、为 Cursor 写项目级 `.cursor/rules/handoff-mem.mdc`，其余客户端只打印可复制片段——**绝不擅自改动你现有的全局配置文件，也绝不往代码子目录里塞 `CLAUDE.md`**。如果你克隆了本仓库，也可以直接跑 `./install.sh`（macOS/Linux）或 `.\install.ps1`（Windows），它们额外会把 `SKILL.md` 复制到 `~/.claude/skills/handoff-mem/` 和 `~/.agents/skills/handoff-mem/`，且遇到已有文件默认跳过（加 `--force` / `-Force` 才覆盖）。
+<details>
+<summary><strong>Claude Code（~/.claude/settings.json Hooks + .mcp.json + Skill）</strong></summary>
 
-<details open>
-<summary><strong>Claude Code（MCP 注册 + Hooks 拆分配置）</strong></summary>
+自动安装写入：`~/.claude/skills/handoff-mem/SKILL.md`、`~/.claude/settings.json`（仅 Hooks）、项目根目录 `.mcp.json`（加 `--no-project-mcp` 可跳过，改用下方 CLI 全局注册）。
 
-1. 注册 stdio MCP（通过 CLI 或项目根目录 `.mcp.json`，**不要**把 `mcpServers` 写进 `~/.claude/settings.json`）：
+1. 注册 stdio MCP（通过项目 `.mcp.json` 或 CLI，**不要**把 `mcpServers` 写进 `~/.claude/settings.json`）：
    ```bash
    claude mcp add handoff-mem -- handoff-mem-mcp
    ```
-   *(若在 `.venv` 中，把末尾的 `handoff-mem-mcp` 换成第 2 步拿到的绝对路径。)*
-
-2. （可选）将以下 Hooks 片段合并进 `~/.claude/settings.json`，让 Claude Code 自动在 `PreCompact` / `Stop` / `SessionStart` 挂载守护（也可运行 `handoff-mem install --target claude-code` 实时打印）：
+2. 合并进 `~/.claude/settings.json`（`PreCompact` / `Stop` 自动哨兵 + `SessionStart` 冷记忆唤醒）：
    ```json
    {
      "hooks": {
@@ -139,7 +227,7 @@ command -v handoff-mem-mcp
            "hooks": [
              {
                "type": "command",
-               "command": "handoff-mem status --harness claude-code --role coding --auto-scan --compact-guard"
+               "command": "handoff-mem hook --harness claude-code --event PreCompact --role auto"
              }
            ]
          }
@@ -149,7 +237,7 @@ command -v handoff-mem-mcp
            "hooks": [
              {
                "type": "command",
-               "command": "handoff-mem status --harness claude-code --role coding --auto-scan --status-line"
+               "command": "handoff-mem hook --harness claude-code --event Stop --role auto"
              }
            ]
          }
@@ -159,7 +247,7 @@ command -v handoff-mem-mcp
            "hooks": [
              {
                "type": "command",
-               "command": "handoff-mem search --limit 5 --max-chars 9000"
+               "command": "handoff-mem hook --harness claude-code --event SessionStart --role auto --max-chars 9000"
              }
            ]
          }
@@ -168,57 +256,14 @@ command -v handoff-mem-mcp
    }
    ```
 
-3. （可选）若克隆了本仓库，运行 `./install.sh --target claude-code`（Windows：`.\install.ps1 -Target claude-code`）安装 `~/.claude/skills/handoff-mem/SKILL.md`。
-
-</details>
-
-<details open>
-<summary><strong>Cursor（项目规则 + MCP 配置）</strong></summary>
-
-1. 在项目根目录写入 Cursor 规则 `.cursor/rules/handoff-mem.mdc`（已存在默认跳过，加 `--force` 覆盖）：
-   ```bash
-   handoff-mem install --target cursor
-   ```
-2. 在项目的 `.cursor/mcp.json`（或用户全局 `~/.cursor/mcp.json`）里加入 MCP 服务（`.venv` 用户把 `command` 换成绝对路径）：
-   ```json
-   {
-     "mcpServers": {
-       "handoff-mem": {
-         "command": "handoff-mem-mcp",
-         "args": []
-       }
-     }
-   }
-   ```
-
 </details>
 
 <details>
-<summary><strong>Antigravity（Skill + mcp_config.json）</strong></summary>
+<summary><strong>Codex CLI（~/.codex/config.toml + hooks.json + Skill）</strong></summary>
 
-1. 安装 `~/.agents/skills/handoff-mem/SKILL.md` 并打印配置片段：
-   ```bash
-   handoff-mem install --target antigravity
-   ```
-2. 将下面片段合并进 `~/.gemini/antigravity/mcp_config.json`（`.venv` 用户把 `command` 换成绝对路径）：
-   ```json
-   {
-     "mcpServers": {
-       "handoff-mem": {
-         "command": "handoff-mem-mcp",
-         "args": []
-       }
-     }
-   }
-   ```
-   *(Antigravity 适配器支持扫描 `transcript_full.jsonl`；仅当本机显式配置了回环环境变量 `ANTIGRAVITY_LS_ADDRESS` 与 `ANTIGRAVITY_CSRF_TOKEN` 且传入 `--spawn` 时才会尝试自动拉起新窗，否则自动退回输出 1 行接棒口令。)*
+自动安装写入：`~/.agents/skills/handoff-mem/SKILL.md`、`~/.codex/config.toml`（不动原有 `notify` 与 plugins）、`~/.codex/hooks.json`。
 
-</details>
-
-<details>
-<summary><strong>Codex CLI（config.toml + 272K 档位保护）</strong></summary>
-
-1. 将下面片段合并进 `~/.codex/config.toml`（或项目内 `.codex/config.toml`，也可由 `handoff-mem install --target codex` 打印）：
+1. 合并进 `~/.codex/config.toml`：
    ```toml
    # handoff-mem: Codex CLI 272K tier protection & MCP server
    model_auto_compact_token_limit = 272000
@@ -227,18 +272,42 @@ command -v handoff-mem-mcp
    command = "handoff-mem-mcp"
    args = []
    ```
-2. （可选）若克隆了本仓库，运行 `./install.sh --target codex`（Windows：`.\install.ps1 -Target codex`）安装 `~/.agents/skills/handoff-mem/SKILL.md`。
+2. 合并进 `~/.codex/hooks.json`：
+   ```json
+   {
+     "hooks": {
+       "SessionStart": [
+         {
+           "hooks": [
+             {
+               "type": "command",
+               "command": "handoff-mem hook --harness codex --event SessionStart --role auto"
+             }
+           ]
+         }
+       ],
+       "Stop": [
+         {
+           "hooks": [
+             {
+               "type": "command",
+               "command": "handoff-mem hook --harness codex --event Stop --role auto"
+             }
+           ]
+         }
+       ]
+     }
+   }
+   ```
 
 </details>
 
 <details>
-<summary><strong>Cline（自定义规则 + MCP 配置）</strong></summary>
+<summary><strong>Cursor（.cursor/rules + mcp.json + hooks.json）</strong></summary>
 
-1. 打印规则内容并存为项目里的 `.clinerules/handoff-mem.md`（或贴进 Cline Custom Instructions）：
-   ```bash
-   handoff-mem install --target cline
-   ```
-2. 在 Cline 的 MCP Servers 设置（`cline_mcp_settings.json`）里加入本地 stdio 服务：
+自动安装写入：`.cursor/rules/handoff-mem.mdc`、`.cursor/mcp.json`、`.cursor/hooks.json`。
+
+1. 写入项目规则与 MCP（`.cursor/mcp.json`）：
    ```json
    {
      "mcpServers": {
@@ -249,37 +318,60 @@ command -v handoff-mem-mcp
      }
    }
    ```
+2. 合并进 `.cursor/hooks.json`（官方 `version: 1` `stop` 钩子）：
+   ```json
+   {
+     "version": 1,
+     "hooks": {
+       "stop": [
+         {
+           "command": "handoff-mem hook --harness cursor --event stop --role auto"
+         }
+       ]
+     }
+   }
+   ```
+
+</details>
+
+<details>
+<summary><strong>Cline（.clinerules/handoff-mem.md + MCP 设置）</strong></summary>
+
+自动安装写入：`.clinerules/handoff-mem.md`（也可通过 `handoff-mem install --target cline --print-only` 打印后粘贴进 Cline Custom Instructions）。
+
+在 Cline 的 MCP Servers 设置（`cline_mcp_settings.json`）里加入本地 stdio 服务：
+
+```json
+{
+  "mcpServers": {
+    "handoff-mem": {
+      "command": "handoff-mem-mcp",
+      "args": []
+    }
+  }
+}
+```
 
 </details>
 
 <details>
 <summary><strong>OpenCode（opencode.json 本地 stdio 直连）</strong></summary>
 
-1. 将下面片段合并进 `opencode.json`（也可由 `handoff-mem install --target opencode` 打印；`.venv` 用户把 `command` 数组第一项换成绝对路径）：
-   ```json
-   {
-     "mcp": {
-       "handoff-mem": {
-         "type": "local",
-         "command": ["handoff-mem-mcp"],
-         "enabled": true
-       }
-     }
-   }
-   ```
-2. （可选）运行 `handoff-mem install --target cline` 复用那份 5 条治理规则提示词。
+自动安装写入：`opencode.json`。也可手动合并：
 
-</details>
-
-### 第 4 步：3 秒验收
-
-重启你的客户端，新开一个对话，发这一句：
-
-```text
-帮我用 handoff-mem 检查一下当前会话状态，并搜一下冷库里有没有历史记录。
+```json
+{
+  "mcp": {
+    "handoff-mem": {
+      "type": "local",
+      "command": ["handoff-mem-mcp"],
+      "enabled": true
+    }
+  }
+}
 ```
 
-只要看到 AI 自动调起了 `session_status` 和 `memory_search` 并返回结构化结果（刚初始化完冷库为空时返回 `count: 0` 也正常），就说明已经完全接通。
+</details>
 
 ---
 
@@ -358,14 +450,18 @@ handoff-mem receipt --zoom "./session.jsonl:42" --before 3 --after 3
 
 ### 4. 终端手动跑通闭环与速查表
 
-平时开发通过 MCP 让 AI 调就行；如果你想在终端直接评估会话状态并签发交接单（或写进 Hooks / 自动化脚本），直接跑 `status` 和 `handoff` 两条核心命令即可：
+平时开发通过 MCP 让 AI 调、由后台 `hook` 自动守望就行；如果你想在终端直接评估会话状态并签发交接单（或写进脚本），直接跑 `status` 和 `handoff` 两条核心命令即可。加上 `--auto-scan` 时，扫描器对三大主力客户端均直接读取**官方精确 Token 与压缩次数（`exact`）**，不再仅靠文件字节粗估：
+
+- **Antigravity**：直接解析 `PLANNER_RESPONSE`（`input_tokens + cache_read_tokens`）与 `CHECKPOINT` 压缩计数，自动排除已折叠的旧媒体和内部缓存目录；
+- **Claude Code**：直接解析 `message.usage`（含 `cache_creation` / `cache_read`）与 `compact_boundary` 压缩次数；
+- **Codex CLI**：直接解析 `token_usage_record` / `last_token_usage` 与 compact 事件计数。
 
 <div align="center">
 <img src="assets/cli_demo.svg" alt="终端演示 handoff-mem status 返回 YELLOW / HANDOFF (zero-loss cold cache swap)，以及 handoff-mem handoff 通过 G1-G5 门禁发布快照并输出 Single-Line Pointer Seed" width="100%" />
 </div>
 
 ```bash
-# 评估四维水位（扫描本机真实日志可加 --auto-scan --harness claude-code）
+# 评估四维水位（扫描本机真实日志可加 --auto-scan --harness claude-code|antigravity|codex）
 handoff-mem status --role coding --harness claude-code \
   --context-pct 62 --turns 34 --idle-sec 420 --b10-mib 36 --w5-mib 18
 
@@ -386,9 +482,9 @@ handoff-mem handoff --scope default --task-id refactor-1 --role coding --harness
 # 1. 初始化本地状态目录（.handoff-mem/：config.json、hot/、memory.sqlite3）
 handoff-mem init
 
-# 2. 零侵入打印或安装指定 Harness 配置
-handoff-mem install --target claude-code
-# 支持：all | antigravity | claude-code | codex | cursor | cline | opencode
+# 2. 预览本机自动探测与安全合并结果（--dry-run 不落盘；去掉即正式合并并自动 .bak 备份）
+handoff-mem install --target auto --dry-run
+# 支持：auto | all | antigravity | claude-code | codex | cursor | cline | opencode
 
 # 3. 零素材跑四模态网线模拟器
 handoff-mem slim --simulate --sim-images 16 --image-mib 1.5 --steps 25 --branches 5 \
@@ -412,27 +508,29 @@ handoff-mem handoff --scope default --task-id refactor-1 --role coding --harness
   --next-step "补齐替代链单测并校验 FTS5 完整性" \
   --persist-decisions --clipboard-text
 
-# 7. 检查 Python / SQLite FTS5、可选 Pillow、已有冷库完整性与客户端目录
-handoff-mem doctor
+# 7. 检查 Python / SQLite FTS5、可选 Pillow、冷库完整性、4 端挂载状态与端到端 Hook 自测
+handoff-mem doctor --test-hook
 ```
 
 </details>
 
-#### CLI 11 个子命令
+#### CLI 13 个子命令
 
 | 子命令 | 作用 |
 |---|---|
+| `handoff-mem setup` | 交互式安装向导：探测已装 AI 工具、勾选安装范围与是否开 Hook、自动初始化 `.handoff-mem/` 并跑 `doctor --test-hook`；加 `--yes` / `-y` 非交互一键完成 |
 | `handoff-mem init` | 初始化 `.handoff-mem/` 目录、`config.json`、`hot/` 目录与 SQLite WAL + FTS5 冷库 `memory.sqlite3` |
-| `handoff-mem status` | 联合评估四维策略（`A × F × W5 × Cache TTL`），输出 `Zone` / `Action` / `Phase` 与单行状态栏 |
+| `handoff-mem status` | 联合评估四维策略（`A × F × W5 × Cache TTL`）；`--auto-scan` 读取 Antigravity / Claude Code / Codex 官方精确 Token 与压缩次数（`exact`） |
+| `handoff-mem hook` | 跨 Harness fail-open 自动哨兵与 `SessionStart` 冷记忆唤醒入口（支持 `--harness`、`--event`、`--role`、`--cooldown-sec`、`--no-cooldown`） |
 | `handoff-mem handoff` | 对渲染后的 ≤150 行交接单执行 G1–G5 门禁，发布不可变快照、写 ColdDB 与 `CURRENT.md`，并输出 Pointer Seed（可选 `--spawn`） |
 | `handoff-mem record` | 向 `ledger_items` 写入 `decision`、`dead_end`、`preference`、`fact` 或 `handoff`（支持 `--supersedes <ID>` 原子替代） |
 | `handoff-mem search` | L1 检索 `ledger_items`（默认硬过滤 `status = 'active'` + `0.5^(age/H)` 衰减；加 `--include-history` 可追溯历史） |
 | `handoff-mem detail` | 按 ID 展开 L2 详情（`body`、`receipt_refs`、`metadata`、`supersedes_id`/`superseded_by`，加 `--lineage` 查完整替代链） |
 | `handoff-mem receipt` | 零 LLM 实时检索本地 JSONL 会话日志并返回 `@receipt:<harness>:<session>:L<line>`；`--zoom` 接收 `<file_path>:<line_number>` |
 | `handoff-mem slim` | 运行 `--simulate` 四模态估算器，或将多张本地图片缩放拼成单张有损 WebP Q80 / JPEG 接触表（默认匿名编号 `#01`） |
-| `handoff-mem install` | 零侵入配置助手：为 Antigravity / Cursor 安装 Skill 或规则文件，为其余 Harness 打印可直接复制的配置片段 |
+| `handoff-mem install` | 默认 `--target auto` 自动探测已装客户端、写入绝对路径并安全合并配置（`.bak` 备份 + 原子写）；支持 `--interactive` / `--yes` / `--no-hooks` / `--dry-run` / `--print-only` / `--pin-workspace` / `--uninstall` |
 | `handoff-mem mcp` | 启动 MCP `2024-11-05` stdio 服务暴露 6 个正交工具（亦可通过 `handoff-mem-mcp` 启动） |
-| `handoff-mem doctor` | 检查 Python、SQLite FTS5、可选 Pillow、已有冷库完整性及已知客户端默认目录 |
+| `handoff-mem doctor` | 检查 Python、SQLite FTS5、可选 Pillow、冷库完整性及 4 端（Antigravity / Claude Code / Codex / Cursor）挂载巡检；支持 `--test-hook` 跑端到端 Hook 自测 |
 
 #### MCP 6 个正交工具
 

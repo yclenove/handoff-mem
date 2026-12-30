@@ -144,7 +144,13 @@ def _detect_harness_and_session(path: Path, obj: Dict[str, Any], hint: Optional[
         harness = "claude-code"
     elif "/.codex/" in p_str or "codex" in p_str or obj.get("type") in ("response_item", "event_msg", "session_meta"):
         harness = "codex"
-    elif obj.get("step_type") in ("USER_INPUT", "PLANNER_RESPONSE", "SYSTEM_MESSAGE", "GENERIC"):
+    elif (obj.get("step_type") or obj.get("type") or obj.get("event_type")) in (
+        "USER_INPUT",
+        "PLANNER_RESPONSE",
+        "SYSTEM_MESSAGE",
+        "GENERIC",
+        "CHECKPOINT",
+    ):
         harness = "antigravity"
     elif "message" in obj and isinstance(obj.get("message"), dict) and obj.get("type") in ("user", "assistant", "system", "progress"):
         harness = "claude-code"
@@ -202,8 +208,8 @@ def parse_jsonl_line(
         or ""
     )
 
-    # 1. Antigravity format
-    step_type = str(obj.get("step_type") or obj.get("event_type") or "").upper()
+    # 1. Antigravity format (supports modern `type` as well as legacy `step_type`/`event_type`)
+    step_type = str(obj.get("step_type") or obj.get("event_type") or obj.get("type") or "").upper()
     if harness == "antigravity" or step_type in (
         "USER_INPUT",
         "PLANNER_RESPONSE",

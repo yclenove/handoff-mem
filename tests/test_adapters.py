@@ -8,16 +8,22 @@ import time
 from pathlib import Path
 
 from handoff_mem.adapters import (
+    ANTIGRAVITY_DEFAULT_CONTEXT_LIMIT,
     CLAUDE_DEFAULT_AUTO_COMPACT_LIMIT,
     CLAUDE_MCP_ADD_COMMAND,
     CODEX_AUTO_COMPACT_TOKEN_LIMIT,
     build_clipboard_takeover,
     create_pinned_handoff_conversation,
+    default_antigravity_config_dir,
+    generate_antigravity_hooks_config,
     generate_antigravity_mcp_config,
     generate_claude_hooks_config,
     generate_claude_mcp_config,
     generate_cline_rule_markdown,
     generate_codex_config_toml,
+    generate_codex_hooks_config,
+    generate_cursor_hooks_config,
+    generate_cursor_mcp_config,
     generate_cursor_rule_mdc,
     generate_opencode_config,
     scan_antigravity_session,
@@ -115,6 +121,12 @@ def test_antigravity_scan_idle_thermal_and_pinned_takeover(tmp_path: Path, monke
 
     mcp_cfg = generate_antigravity_mcp_config()
     assert mcp_cfg["mcpServers"]["handoff-mem"]["command"] == "handoff-mem-mcp"
+    assert ANTIGRAVITY_DEFAULT_CONTEXT_LIMIT == 1_000_000
+    assert default_antigravity_config_dir(tmp_path) == tmp_path / ".gemini" / "config"
+    agy_hooks = generate_antigravity_hooks_config(cli_command=r"C:\Program Files\Python\handoff-mem.exe")
+    assert set(agy_hooks["handoff-mem"].keys()) == {"SessionStart", "PreInvocation"}
+    assert '"C:\\Program Files\\Python\\handoff-mem.exe"' in agy_hooks["handoff-mem"]["PreInvocation"][0]["command"]
+    assert "--harness antigravity --event PreInvocation" in agy_hooks["handoff-mem"]["PreInvocation"][0]["command"]
 
 
 def test_claude_code_codex_cursor_cline_opencode_adapters(tmp_path: Path) -> None:
@@ -141,14 +153,15 @@ def test_claude_code_codex_cursor_cline_opencode_adapters(tmp_path: Path) -> Non
     hooks = generate_claude_hooks_config()
     assert set(hooks["hooks"].keys()) == {"PreCompact", "Stop", "SessionStart"}
     assert "mcpServers" not in hooks  # S0-05: settings.json must NOT contain mcpServers
-    assert "--auto-scan" in hooks["hooks"]["PreCompact"][0]["hooks"][0]["command"]
-    assert "--auto-scan" in hooks["hooks"]["Stop"][0]["hooks"][0]["command"]
+    assert "hook --harness claude-code --event PreCompact" in hooks["hooks"]["PreCompact"][0]["hooks"][0]["command"]
+    assert "hook --harness claude-code --event Stop" in hooks["hooks"]["Stop"][0]["hooks"][0]["command"]
+    assert "hook --harness claude-code --event SessionStart" in hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"]
     assert "9000" in hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"]
     cc_mcp = generate_claude_mcp_config()
     assert cc_mcp["mcpServers"]["handoff-mem"]["command"] == "handoff-mem-mcp"
     assert "claude mcp add handoff-mem" in CLAUDE_MCP_ADD_COMMAND
 
-    # Codex CLI scan + config.toml (S1-6: Windows backslash path escaping valid in TOML)
+    # Codex CLI scan + config.toml + hooks.json (S1-6: Windows backslash path escaping valid in TOML)
     codex_jsonl = tmp_path / "codex_session.jsonl"
     codex_jsonl.write_text(
         json.dumps({"type": "response_item", "payload": {"role": "user", "content": [{"type": "input_text", "text": "Fix bug"}]}})
@@ -161,6 +174,9 @@ def test_claude_code_codex_cursor_cline_opencode_adapters(tmp_path: Path) -> Non
     assert "model_auto_compact_token_limit = 272000" in toml_txt
     assert "[mcp_servers.handoff_mem]" in toml_txt
     assert r"C:\\Users\\dev\\proj\\.handoff-mem\\memory.sqlite3" in toml_txt
+    cdx_hooks = generate_codex_hooks_config()
+    assert set(cdx_hooks["hooks"].keys()) == {"SessionStart", "Stop"}
+    assert "hook --harness codex --event Stop" in cdx_hooks["hooks"]["Stop"][0]["hooks"][0]["command"]
     try:
         import tomllib  # Python 3.11+
     except ImportError:
@@ -173,6 +189,11 @@ def test_claude_code_codex_cursor_cline_opencode_adapters(tmp_path: Path) -> Non
     mdc = generate_cursor_rule_mdc()
     assert "alwaysApply: true" in mdc
     assert "session_status" in mdc
+    cur_mcp = generate_cursor_mcp_config()
+    assert cur_mcp["mcpServers"]["handoff-mem"]["command"] == "handoff-mem-mcp"
+    cur_hooks = generate_cursor_hooks_config()
+    assert cur_hooks["version"] == 1
+    assert "hook --harness cursor --event stop" in cur_hooks["hooks"]["stop"][0]["command"]
     assert "handoff_create" in generate_cline_rule_markdown()
     assert generate_opencode_config()["mcp"]["handoff-mem"]["command"] == ["handoff-mem-mcp"]
     clip = build_clipboard_takeover(

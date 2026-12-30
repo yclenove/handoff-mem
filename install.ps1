@@ -1,109 +1,344 @@
 ﻿<#
 .SYNOPSIS
-Zero-intrusion installer for handoff-mem across Antigravity, Claude Code, Codex CLI, Cursor, Cline, and OpenCode.
-Never overwrites existing private user skills or injects CLAUDE.md into project subdirectories.
+Zero-friction one-line installer for handoff-mem (v0.2.0) — Windows PowerShell 5.1+ compatible.
+
+Human interactive (remote one-liner):
+  irm https://raw.githubusercontent.com/yclenove/handoff-mem/main/install.ps1 | iex
+
+AI / CI non-blocking one-liner:
+  $env:HANDOFF_MEM_YES='1'; irm https://raw.githubusercontent.com/yclenove/handoff-mem/main/install.ps1 | iex
+
+Local repo usage:
+  .\install.ps1 [-Yes] [-Target auto|all|...] [-DryRun] [-Uninstall] [-NoHooks]
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet("all", "antigravity", "claude-code", "codex", "cursor", "cline", "opencode")]
-    [string]$Target = "all",
+    [ValidateSet("", "auto", "all", "antigravity", "claude-code", "codex", "cursor", "cline", "opencode")]
+    [string]$Target = "",
     [string]$Workspace = (Get-Location).Path,
+    [string]$Role = "auto",
+    [string]$VenvDir = "",
+    [string]$RepoUrl = "https://github.com/yclenove/handoff-mem.git",
+    [switch]$Yes,
     [switch]$DryRun,
-    [switch]$Force
+    [switch]$PrintOnly,
+    [switch]$Uninstall,
+    [switch]$NoHooks,
+    [switch]$NoInit,
+    [switch]$NoProjectMcp,
+    [switch]$PinWorkspace,
+    [switch]$Force,
+    [switch]$SkipPip
 )
 
-$ErrorActionPreference = "Stop"
-$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$SkillSrc = Join-Path $ScriptDir "skills\handoff-mem\SKILL.md"
+# Run entire installer inside an isolated child scope `& { ... }` (zero variable leakage into `irm | iex` caller scope,
+# real-time unbuffered console streaming for interactive prompts, and guaranteed restoration of $ErrorActionPreference).
+& {
+    param(
+        [string]$ScriptPath,
+        [string]$Target,
+        [string]$Workspace,
+        [string]$Role,
+        [string]$VenvDir,
+        [string]$RepoUrl,
+        [bool]$Yes,
+        [bool]$DryRun,
+        [bool]$PrintOnly,
+        [bool]$Uninstall,
+        [bool]$NoHooks,
+        [bool]$NoInit,
+        [bool]$NoProjectMcp,
+        [bool]$PinWorkspace,
+        [bool]$Force,
+        [bool]$SkipPip
+    )
 
-$CursorRuleFallback = @"
----
-description: Cache-aware session governance, lossless handoff, and state-machine cold memory rules
-globs:
-alwaysApply: true
----
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Stop"
+    $IsIexMode = [string]::IsNullOrWhiteSpace($ScriptPath)
+    $state = @{ ExitCode = 0 }
 
-# handoff-mem Session Governance
-
-- Treat the active chat window as temporary working RAM, not long-term memory.
-- Never switch windows on fixed turn counts; evaluate Accuracy (A) x Flow (F) x Media Wire Bytes (W5) x Prompt Cache TTL.
-- Protect warm Prompt Cache windows (5-10 min): avoid breaking prefix discounts in YELLOW zone; prefer zero-loss opportunistic handoff once idle exceeds cache TTL.
-- Never interrupt an active Freeze Zone (mid-refactor / unconfirmed external ops); finish a recoverable checkpoint first.
-- Pack multi-image screenshots into a single contact sheet via ``handoff-mem slim`` before attaching.
-- Use the 6 ``handoff-mem`` MCP tools (``session_status``, ``memory_search``, ``memory_detail``, ``memory_record``, ``receipt_search``, ``handoff_create``) instead of pasting raw logs.
-- Never revive ``[DEAD_END / 禁区]`` approaches or ``superseded`` decisions.
-"@
-
-function Install-SkillFile {
-    param([string]$Destination)
-    if (-not (Test-Path $SkillSrc)) {
-        Write-Warning "SKILL.md not found at $SkillSrc"
-        return
+    function Test-EnvTruthy {
+        param([string]$Val)
+        if ([string]::IsNullOrWhiteSpace($Val)) { return $false }
+        $norm = $Val.Trim().ToLowerInvariant()
+        return ($norm -eq "1" -or $norm -eq "true" -or $norm -eq "yes")
     }
-    if ((Test-Path $Destination) -and (-not $Force)) {
-        Write-Host "[skip] Existing file preserved: $Destination (pass -Force to update handoff-mem skill)"
-        return
-    }
-    if ($DryRun) {
-        Write-Host "[dry-run] Would install skill -> $Destination"
-    } else {
-        $parent = Split-Path -Parent $Destination
-        New-Item -ItemType Directory -Force -Path $parent | Out-Null
-        Copy-Item -Path $SkillSrc -Destination $Destination -Force
-        Write-Host "[ok] Installed skill -> $Destination"
-    }
-}
 
-if ($Target -eq "all" -or $Target -eq "antigravity") {
-    $dst = Join-Path $HOME ".agents\skills\handoff-mem\SKILL.md"
-    Install-SkillFile -Destination $dst
-    Write-Host "[info] Antigravity MCP snippet: run 'handoff-mem install --target antigravity --dry-run'"
-}
-
-if ($Target -eq "all" -or $Target -eq "claude-code") {
-    $dst = Join-Path $HOME ".claude\skills\handoff-mem\SKILL.md"
-    Install-SkillFile -Destination $dst
-    Write-Host "[info] Claude Code Hooks/MCP snippet: run 'handoff-mem install --target claude-code --dry-run'"
-    Write-Host "[info] Note: handoff-mem never writes CLAUDE.md into your project subdirectories."
-}
-
-if ($Target -eq "all" -or $Target -eq "codex") {
-    $dst = Join-Path $HOME ".agents\skills\handoff-mem\SKILL.md"
-    Install-SkillFile -Destination $dst
-    Write-Host "[info] Codex CLI 272K config snippet: run 'handoff-mem install --target codex --dry-run'"
-}
-
-if ($Target -eq "all" -or $Target -eq "cursor") {
-    $dst = Join-Path $Workspace ".cursor\rules\handoff-mem.mdc"
-    if ((Test-Path $dst) -and (-not $Force)) {
-        Write-Host "[skip] Existing Cursor rule preserved: $dst"
-    } elseif ($DryRun) {
-        Write-Host "[dry-run] Would write Cursor rule -> $dst"
-    } else {
-        $parent = Split-Path -Parent $dst
-        New-Item -ItemType Directory -Force -Path $parent | Out-Null
-        if (Get-Command handoff-mem -ErrorAction SilentlyContinue) {
-            $cliArgs = @("install", "--target", "cursor", "--workspace", $Workspace)
-            if ($Force) { $cliArgs += "--force" }
-            & handoff-mem @cliArgs | Out-Null
-            if ($LASTEXITCODE -ne 0) {
-                Write-Error "handoff-mem install failed with exit code $LASTEXITCODE"
-                exit $LASTEXITCODE
-            }
-        } else {
-            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-            [System.IO.File]::WriteAllText($dst, $CursorRuleFallback + "`n", $utf8NoBom)
+    function Invoke-NativeCommand {
+        <#
+        Execute a native binary safely under Windows PowerShell 5.1+ AND PowerShell 7+
+        without turning native stderr warnings into terminating NativeCommandError exceptions.
+        Sets $state.ExitCode strictly from $LASTEXITCODE and preserves caller's EAP.
+        #>
+        param(
+            [string]$Exe,
+            [string[]]$ArgsList,
+            [switch]$Quiet
+        )
+        $oldEap = $ErrorActionPreference
+        $hasNativePref = $null -ne (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue)
+        $oldNativePref = $null
+        if ($hasNativePref) {
+            $oldNativePref = $PSNativeCommandUseErrorActionPreference
+            $PSNativeCommandUseErrorActionPreference = $false
         }
-        Write-Host "[ok] Installed Cursor rule -> $dst"
+        $ErrorActionPreference = "Continue"
+        try {
+            $global:LASTEXITCODE = 0
+            if ($Quiet) {
+                & $Exe @ArgsList *> $null
+            } else {
+                & $Exe @ArgsList
+            }
+            $state.ExitCode = [int]$LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $oldEap
+            if ($hasNativePref) {
+                $PSNativeCommandUseErrorActionPreference = $oldNativePref
+            }
+        }
     }
-}
 
-if ($Target -eq "all" -or $Target -eq "cline") {
-    Write-Host "[info] Cline rules snippet: run 'handoff-mem install --target cline --dry-run'"
-}
+    function Complete-Installer {
+        param(
+            [int]$Code = 0,
+            [string]$ErrorMessage = ""
+        )
+        if ($Code -ne 0) {
+            if ($IsIexMode) {
+                if ([string]::IsNullOrWhiteSpace($ErrorMessage)) {
+                    $ErrorMessage = "handoff-mem installer exited with code $Code."
+                }
+                throw $ErrorMessage
+            } else {
+                if (-not [string]::IsNullOrWhiteSpace($ErrorMessage)) {
+                    Write-Error $ErrorMessage
+                }
+                exit $Code
+            }
+        }
+        if (-not $IsIexMode) {
+            exit 0
+        }
+    }
 
-if ($Target -eq "all" -or $Target -eq "opencode") {
-    Write-Host "[info] OpenCode MCP snippet: run 'handoff-mem install --target opencode --dry-run'"
-}
+    function Find-Python39 {
+        $candidates = @()
+        $pyCmd = Get-Command py -ErrorAction SilentlyContinue
+        if ($pyCmd) {
+            $candidates += ,@($pyCmd.Source, @("-3"))
+        }
+        foreach ($cmdName in @("python", "python3")) {
+            $foundAll = Get-Command $cmdName -All -ErrorAction SilentlyContinue
+            foreach ($item in $foundAll) {
+                $src = $item.Source
+                if ([string]::IsNullOrWhiteSpace($src)) { continue }
+                # Skip Windows Store app-execution alias stubs that hang or open Microsoft Store
+                if ($src -like "*\WindowsApps\*") { continue }
+                $candidates += ,@($src, @())
+            }
+        }
+        foreach ($entry in $candidates) {
+            $exe = $entry[0]
+            $prefix = $entry[1]
+            $checkArgs = @()
+            $checkArgs += $prefix
+            $checkArgs += @("-c", "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)")
+            Invoke-NativeCommand -Exe $exe -ArgsList $checkArgs -Quiet
+            if ($state.ExitCode -eq 0) {
+                return ,@($exe, $prefix)
+            }
+        }
+        return $null
+    }
 
-Write-Host "Done (target=$Target, dry_run=$DryRun)."
+    try {
+        # Apply environment overrides (especially useful under `irm ... | iex`)
+        if (-not $Yes -and (Test-EnvTruthy $env:HANDOFF_MEM_YES)) { $Yes = $true }
+        if (-not $DryRun -and (Test-EnvTruthy $env:HANDOFF_MEM_DRY_RUN)) { $DryRun = $true }
+        if (-not $NoHooks -and (Test-EnvTruthy $env:HANDOFF_MEM_NO_HOOKS)) { $NoHooks = $true }
+        if (-not $NoInit -and (Test-EnvTruthy $env:HANDOFF_MEM_NO_INIT)) { $NoInit = $true }
+        if ([string]::IsNullOrWhiteSpace($Target) -and -not [string]::IsNullOrWhiteSpace($env:HANDOFF_MEM_TARGET)) {
+            $Target = $env:HANDOFF_MEM_TARGET
+        }
+        if (-not [string]::IsNullOrWhiteSpace($env:HANDOFF_MEM_REPO_URL)) {
+            $RepoUrl = $env:HANDOFF_MEM_REPO_URL
+        }
+
+        $ScriptDir = $null
+        if (-not $IsIexMode) {
+            $ScriptDir = Split-Path -Parent $ScriptPath
+        }
+        $IsLocalRepo = $false
+        if ($ScriptDir -and (Test-Path (Join-Path $ScriptDir "pyproject.toml")) -and (Test-Path (Join-Path $ScriptDir "src\handoff_mem"))) {
+            $IsLocalRepo = $true
+        }
+
+        # Determine isolated venv location
+        if ([string]::IsNullOrWhiteSpace($VenvDir)) {
+            if (-not [string]::IsNullOrWhiteSpace($env:HANDOFF_MEM_VENV)) {
+                $VenvDir = $env:HANDOFF_MEM_VENV
+            } elseif (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+                $VenvDir = Join-Path $env:LOCALAPPDATA "handoff-mem\venv"
+            } else {
+                $VenvDir = Join-Path $HOME ".handoff-mem\venv"
+            }
+        }
+
+        $VenvCli = Join-Path $VenvDir "Scripts\handoff-mem.exe"
+        $HmCli = $null
+        $UseDirectPy = $false
+        $PyEntry = $null
+        $NoMutateVenv = $SkipPip -or $DryRun -or $PrintOnly -or $Uninstall
+
+        if ($NoMutateVenv) {
+            if (Test-Path $VenvCli) {
+                $HmCli = $VenvCli
+            } elseif (Get-Command handoff-mem -ErrorAction SilentlyContinue) {
+                $HmCli = (Get-Command handoff-mem).Source
+            } elseif ($IsLocalRepo) {
+                $PyEntry = Find-Python39
+                if ($PyEntry) {
+                    $UseDirectPy = $true
+                }
+            }
+        }
+
+        # Never create a venv or run pip during DryRun / PrintOnly / Uninstall / SkipPip!
+        if ($NoMutateVenv -and (-not $HmCli) -and (-not $UseDirectPy)) {
+            if ($DryRun) {
+                Write-Host "[dry-run] handoff-mem is not yet installed. Would create isolated venv at $VenvDir and install from $RepoUrl."
+                Complete-Installer -Code 0
+                return
+            } elseif ($Uninstall) {
+                Write-Host "[handoff-mem] No installed CLI found at $VenvCli or PATH. Nothing to uninstall."
+                Complete-Installer -Code 0
+                return
+            } else {
+                Complete-Installer -Code 1 -ErrorMessage "handoff-mem CLI not found. Re-run without -SkipPip / -PrintOnly to install."
+                return
+            }
+        }
+
+        if (-not $HmCli -and -not $UseDirectPy) {
+            $PyEntry = Find-Python39
+            if (-not $PyEntry) {
+                Complete-Installer -Code 1 -ErrorMessage "Python 3.9+ is required to install handoff-mem. Install Python 3.9+ from https://www.python.org/downloads/ and re-run."
+                return
+            }
+
+            $VenvPy = Join-Path $VenvDir "Scripts\python.exe"
+            $VenvPip = Join-Path $VenvDir "Scripts\pip.exe"
+
+            if (-not (Test-Path $VenvPy)) {
+                Write-Host "[handoff-mem] Creating isolated virtual environment at $VenvDir..."
+                $venvParent = Split-Path -Parent $VenvDir
+                if (-not [string]::IsNullOrWhiteSpace($venvParent)) {
+                    New-Item -ItemType Directory -Force -Path $venvParent | Out-Null
+                }
+                $venvArgs = @()
+                $venvArgs += $PyEntry[1]
+                $venvArgs += @("-m", "venv", $VenvDir)
+                Invoke-NativeCommand -Exe $PyEntry[0] -ArgsList $venvArgs
+                if ($state.ExitCode -ne 0) {
+                    Complete-Installer -Code $state.ExitCode -ErrorMessage "Failed to create Python virtual environment at $VenvDir (exit $($state.ExitCode))."
+                    return
+                }
+            }
+
+            Invoke-NativeCommand -Exe $VenvPip -ArgsList @("install", "--quiet", "--upgrade", "pip") -Quiet
+
+            if ($IsLocalRepo) {
+                Write-Host "[handoff-mem] Installing from local repo ($ScriptDir) into $VenvDir..."
+                Invoke-NativeCommand -Exe $VenvPip -ArgsList @("install", "--upgrade", "-e", ($ScriptDir + "[media]"))
+                if ($state.ExitCode -ne 0) {
+                    Write-Host "[handoff-mem] Optional Pillow [media] extra failed; falling back to pure-stdlib core..."
+                    Invoke-NativeCommand -Exe $VenvPip -ArgsList @("install", "--upgrade", "-e", $ScriptDir)
+                    if ($state.ExitCode -ne 0) {
+                        Complete-Installer -Code $state.ExitCode -ErrorMessage "Failed to install handoff-mem core package (exit $($state.ExitCode))."
+                        return
+                    }
+                }
+            } else {
+                Write-Host "[handoff-mem] Installing handoff-mem from $RepoUrl into $VenvDir..."
+                Invoke-NativeCommand -Exe $VenvPip -ArgsList @("install", "--upgrade", ("handoff-mem[media] @ git+" + $RepoUrl))
+                if ($state.ExitCode -ne 0) {
+                    Write-Host "[handoff-mem] Optional Pillow [media] extra failed; falling back to pure-stdlib core..."
+                    Invoke-NativeCommand -Exe $VenvPip -ArgsList @("install", "--upgrade", ("handoff-mem @ git+" + $RepoUrl))
+                    if ($state.ExitCode -ne 0) {
+                        Complete-Installer -Code $state.ExitCode -ErrorMessage "Failed to install handoff-mem core package (exit $($state.ExitCode))."
+                        return
+                    }
+                }
+            }
+
+            $HmCli = $VenvCli
+        }
+
+        function Invoke-HandoffMem {
+            param([string[]]$CliArgs)
+            if ($UseDirectPy) {
+                $srcPath = Join-Path $ScriptDir "src"
+                $prevPyPath = $env:PYTHONPATH
+                if ($prevPyPath) {
+                    $env:PYTHONPATH = "$srcPath;$prevPyPath"
+                } else {
+                    $env:PYTHONPATH = $srcPath
+                }
+                try {
+                    $fullArgs = @()
+                    $fullArgs += $PyEntry[1]
+                    $fullArgs += @("-m", "handoff_mem.cli")
+                    $fullArgs += $CliArgs
+                    Invoke-NativeCommand -Exe $PyEntry[0] -ArgsList $fullArgs
+                } finally {
+                    $env:PYTHONPATH = $prevPyPath
+                }
+            } else {
+                Invoke-NativeCommand -Exe $HmCli -ArgsList $CliArgs
+            }
+        }
+
+        # Route preview/snippet/uninstall to `install`; route all setup flows (including `-Target <h>`) to `setup`
+        if ($DryRun -or $PrintOnly -or $Uninstall) {
+            $effTarget = if ([string]::IsNullOrWhiteSpace($Target)) { "auto" } else { $Target }
+            $instArgs = @("install", "--target", $effTarget, "--workspace", $Workspace, "--role", $Role)
+            if ($Yes) { $instArgs += "--yes" }
+            if ($DryRun) { $instArgs += "--dry-run" }
+            if ($PrintOnly) { $instArgs += "--print-only" }
+            if ($Uninstall) { $instArgs += "--uninstall" }
+            if ($NoHooks) { $instArgs += "--no-hooks" }
+            if ($NoProjectMcp) { $instArgs += "--no-project-mcp" }
+            if ($PinWorkspace) { $instArgs += "--pin-workspace" }
+            if ($Force) { $instArgs += "--force" }
+            Invoke-HandoffMem -CliArgs $instArgs
+            Complete-Installer -Code $state.ExitCode
+            return
+        }
+
+        $setupArgs = @("setup", "--workspace", $Workspace, "--role", $Role)
+        if (-not [string]::IsNullOrWhiteSpace($Target)) { $setupArgs += @("--target", $Target) }
+        if ($NoHooks) { $setupArgs += "--no-hooks" }
+        if ($NoInit) { $setupArgs += "--no-init" }
+        if ($NoProjectMcp) { $setupArgs += "--no-project-mcp" }
+        if ($PinWorkspace) { $setupArgs += "--pin-workspace" }
+        if ($Force) { $setupArgs += "--force" }
+
+        $isInputRedirected = $true
+        try {
+            $isInputRedirected = [Console]::IsInputRedirected
+        } catch {
+            $isInputRedirected = $true
+        }
+        $isNonInteractive = $Yes -or (-not [Environment]::UserInteractive) -or $isInputRedirected
+        if ($isNonInteractive) {
+            $setupArgs += "--yes"
+        }
+
+        Invoke-HandoffMem -CliArgs $setupArgs
+        Complete-Installer -Code $state.ExitCode
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+} $(if ($MyInvocation -and $MyInvocation.MyCommand) { $MyInvocation.MyCommand.Path } else { "" }) $Target $Workspace $Role $VenvDir $RepoUrl ([bool]$Yes) ([bool]$DryRun) ([bool]$PrintOnly) ([bool]$Uninstall) ([bool]$NoHooks) ([bool]$NoInit) ([bool]$NoProjectMcp) ([bool]$PinWorkspace) ([bool]$Force) ([bool]$SkipPip)

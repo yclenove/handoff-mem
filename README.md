@@ -52,84 +52,172 @@ When `handoff_create` finishes, your agent outputs a Single-Line Pointer Seed in
 
 That's the whole handoff: **open a blank window → paste that line → press Enter.** The new agent reads the brief, checks the `sha256` digest and live repo state, pulls active cold memory on demand via `memory_search`, and executes the single next step.
 
+### Automatic background sentinel (silent until needed)
+
+You don't even have to remember to ask. Once installed, the native `handoff-mem hook` sentinel watches quietly in the background:
+
+- **Zero noise in GREEN / warm cache**: strictly fail-open (returns `{}` with exit code `0`), never interrupting your chat.
+- **One gentle line only when it matters**: alerts only when a session crosses a `RED` line (repeated compacts, context or media wire pressure) or drifts past a cold cache window, appending a short offer to run `handoff_create`. Automatically skips subagents and stop-hook loops, with a **15-minute (900s) / 5-turn cooldown** (bypassed only on zone escalation or a new compaction).
+- **Automatic cold-memory wakeup**: `SessionStart` surfaces active locked decisions and `[DEAD_END / 禁区]` red lines from the project's `.handoff-mem/memory.sqlite3` as soon as a fresh window opens (and stays silent without creating a DB in uninitialized folders).
+
 ---
 
 ## 2-minute setup
 
-Core governance, the SQLite WAL + FTS5 cold vault, G1–G5 handoff publishing, and the stdio MCP server declare **zero mandatory third-party Python dependencies** (Python 3.9+ with SQLite FTS5 enabled). Add the optional `[media]` extra (`Pillow`) if you want local contact-sheet packing.
+Core governance, the SQLite WAL + FTS5 cold vault, G1–G5 handoff publishing, cross-harness sentinel hooks, and the stdio MCP server declare **zero mandatory third-party Python dependencies** (Python 3.9+ with SQLite FTS5 enabled). Add the optional `[media]` extra (`Pillow`) if you want local contact-sheet packing.
 
-### Step 1: Install, verify, and initialize a repo
+### Option A: Let your AI install it (fastest)
+
+Paste this prompt directly into **Claude Code, Antigravity, Cursor, or Codex**. Your agent runs the non-blocking `--yes` flow end to end and reports back:
+
+```text
+Please install https://github.com/yclenove/handoff-mem on this machine and wire it into the current project:
+1. Install handoff-mem[media] into an isolated virtual environment (or run install.sh --yes / install.ps1 -Yes);
+2. Run `handoff-mem setup --yes` in this repo (initializes .handoff-mem/, updates .gitignore, safely merges MCP + auto-reminder hooks + Skill for detected AI tools, and runs `doctor --test-hook`);
+3. Report which harnesses are active and whether I need to restart the client.
+```
+
+### Option B: Install yourself in one line (isolated venv + guided wizard)
+
+**macOS / Linux (Bash / Zsh):**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/yclenove/handoff-mem/main/install.sh | bash
+```
+
+**Windows (PowerShell 5.1+):**
+
+```powershell
+irm https://raw.githubusercontent.com/yclenove/handoff-mem/main/install.ps1 | iex
+```
+
+What that single line does:
+
+1. **Creates an isolated venv**: installs into `~/.handoff-mem/venv` on macOS/Linux (symlinking into `~/.local/bin`) or `%LOCALAPPDATA%\handoff-mem\venv` on Windows — never touches system Python or hits PEP 668 errors, and falls back cleanly to the pure-stdlib core if Pillow wheels/build tools aren't available.
+2. **Launches the interactive `handoff-mem setup` wizard**: detects and pre-checks your installed AI clients, lets you toggle automatic reminder hooks, shows every file before touching disk, and creates `.bak.<timestamp>` backups (never altering your existing MCP servers, hooks, or Codex `notify`/plugins, and never injecting `CLAUDE.md`). Hit Enter through the defaults to finish in seconds and run `doctor --test-hook`.
+
+For headless/CI runs, re-running in a new repo, skipping hooks, or clean removal:
+
+```bash
+# Non-interactive one-liner (headless / CI / AI subprocesses auto-fallback to --yes)
+curl -fsSL https://raw.githubusercontent.com/yclenove/handoff-mem/main/install.sh | bash -s -- --yes
+# Windows PowerShell non-interactive: $env:HANDOFF_MEM_YES='1'; irm https://raw.githubusercontent.com/yclenove/handoff-mem/main/install.ps1 | iex
+
+# Re-run the wizard in any new repo, or preview / skip hooks / uninstall cleanly
+handoff-mem setup                              # Interactive wizard (new repo or toggle clients/hooks)
+handoff-mem install --target auto --dry-run    # Preview changes without writing
+handoff-mem install --target auto --no-hooks   # Install Skill + MCP only (no auto-reminder hooks)
+handoff-mem install --target auto --uninstall  # Remove only handoff-mem entries, keeping everything else intact
+```
+
+*(Global hooks detect the active workspace dynamically from stdin, so switching repos needs no reinstall; pass `--pin-workspace` if you want to pin a single repo.)*
+
+### Restart & 3-second sanity check
+
+Restart your client, open a fresh chat, and ask:
+
+```text
+Use handoff-mem to check this session's status and search cold memory for any existing records.
+```
+
+Once you see the client call `session_status` and `memory_search` and return structured JSON (`count: 0` on a fresh repo is expected), setup is done.
+
+### Option C: Manual `pip` install & 6-client config reference
+
+> Prefer managing your own venv or wiring configs by hand? Expand the sections below (or run `handoff-mem install --target <harness> --print-only` to print snippets with your resolved paths). Inside a `.venv`, replace `"handoff-mem-mcp"` with the output of `command -v handoff-mem-mcp` (PowerShell: `(Get-Command handoff-mem-mcp).Source`).
+
+<details>
+<summary><strong>Manual pip / editable source install (Bash &amp; PowerShell)</strong></summary>
 
 > PyPI release is planned next. Install directly from GitHub today:
 
 **macOS / Linux (Bash / Zsh):**
 
 ```bash
-# Option A: one-line install into your active Python / venv
+# Option 1: one-line install into your active Python / venv
 pip install "handoff-mem[media] @ git+https://github.com/yclenove/handoff-mem.git"
 
-# Option B: clone and install editable inside a dedicated venv
+# Option 2: clone and install editable inside a dedicated venv
 git clone https://github.com/yclenove/handoff-mem.git && cd handoff-mem
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[media]"
 
-# Verify Python, SQLite FTS5, and optional Pillow
-handoff-mem doctor
-
-# Initialize local state inside your project repo (and ignore .handoff-mem/)
+# Run the guided setup wizard in your project repo (or pass --yes for non-interactive)
 cd /path/to/your-project
-handoff-mem init
-echo ".handoff-mem/" >> .gitignore
+handoff-mem setup
 ```
 
 **Windows (PowerShell):**
 
 ```powershell
-# Option A: one-line install into your active Python / venv
+# Option 1: one-line install into your active Python / venv
 pip install "handoff-mem[media] @ git+https://github.com/yclenove/handoff-mem.git"
 
-# Option B: clone and install editable inside a dedicated venv
+# Option 2: clone and install editable inside a dedicated venv
 git clone https://github.com/yclenove/handoff-mem.git; Set-Location handoff-mem
 python -m venv .venv; .\.venv\Scripts\Activate.ps1
 pip install -e ".[media]"
 
-# Verify environment, then initialize inside your project repo
-handoff-mem doctor
+# Run the guided setup wizard in your project repo (or pass --yes for non-interactive)
 Set-Location D:\path\to\your-project
-handoff-mem init
-Add-Content .gitignore ".handoff-mem/"
+handoff-mem setup
 ```
 
-### Step 2: Grab the full path to `handoff-mem-mcp` (venv users)
+*(You can also run `handoff-mem init` + `handoff-mem install --target auto` + `handoff-mem doctor --test-hook`, or invoke the repo's `./install.sh` / `.\install.ps1` directly.)*
 
-GUI clients (Cursor, Antigravity, Cline, etc.) rarely inherit your shell's `.venv` `PATH`. With your venv active, grab the full executable path and paste it into `command` in Step 3:
+</details>
 
-```bash
-# macOS / Linux
-command -v handoff-mem-mcp
-```
+<details>
+<summary><strong>Antigravity (~/.gemini/config/mcp_config.json + hooks.json + Skill)</strong></summary>
 
-```powershell
-# Windows PowerShell
-(Get-Command handoff-mem-mcp).Source
-```
+Auto-install writes: `~/.agents/skills/handoff-mem/SKILL.md`, `~/.gemini/config/mcp_config.json`, `~/.gemini/config/hooks.json`.
 
-*(If installed globally on `PATH`, `"handoff-mem-mcp"` works directly. If a GUI client launches MCP outside your project directory, you can also pin the repo via `"args": ["--workspace", "/path/to/your-project"]` or `"args": ["--db", "/path/to/memory.sqlite3"]`.)*
+1. Merge into `~/.gemini/config/mcp_config.json`:
+   ```json
+   {
+     "mcpServers": {
+       "handoff-mem": {
+         "command": "handoff-mem-mcp",
+         "args": []
+       }
+     }
+   }
+   ```
+2. Merge into `~/.gemini/config/hooks.json` (`SessionStart` memory wakeup + `PreInvocation` 4D sentinel):
+   ```json
+   {
+     "handoff-mem": {
+       "SessionStart": [
+         {
+           "type": "command",
+           "command": "handoff-mem hook --harness antigravity --event SessionStart --role auto",
+           "timeout": 10
+         }
+       ],
+       "PreInvocation": [
+         {
+           "type": "command",
+           "command": "handoff-mem hook --harness antigravity --event PreInvocation --role auto",
+           "timeout": 10
+         }
+       ]
+     }
+   }
+   ```
+   *(Reads exact `PLANNER_RESPONSE` token counts and `CHECKPOINT` compactions; optional `--spawn` loopback window creation only activates when `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are set locally, degrading safely to the 1-line pointer seed otherwise.)*
 
-### Step 3: Copy the config for your client
+</details>
 
-> **Zero-intrusion guarantee:** `handoff-mem install --target <harness>` only installs `SKILL.md` for Antigravity and `.cursor/rules/handoff-mem.mdc` for Cursor; for all other clients it prints copy-paste snippets and **never modifies your existing global config files or writes `CLAUDE.md` into project subdirectories**. If you cloned the repo, `./install.sh` (macOS/Linux) and `.\install.ps1` (Windows) also copy `SKILL.md` into `~/.claude/skills/handoff-mem/` and `~/.agents/skills/handoff-mem/`, skipping existing files unless `--force` / `-Force` is passed.
+<details>
+<summary><strong>Claude Code (~/.claude/settings.json Hooks + .mcp.json + Skill)</strong></summary>
 
-<details open>
-<summary><strong>Claude Code (split MCP registration + Hooks)</strong></summary>
+Auto-install writes: `~/.claude/skills/handoff-mem/SKILL.md`, `~/.claude/settings.json` (hooks only), and project `.mcp.json` (pass `--no-project-mcp` to skip `.mcp.json` and register globally via CLI).
 
-1. Register the stdio MCP server via CLI or project `.mcp.json` (keep `mcpServers` **out** of `~/.claude/settings.json`):
+1. Register stdio MCP via `.mcp.json` or CLI (keep `mcpServers` **out** of `~/.claude/settings.json`):
    ```bash
    claude mcp add handoff-mem -- handoff-mem-mcp
    ```
-   *(Replace `handoff-mem-mcp` with the absolute path from Step 2 if installed in a `.venv`.)*
-
-2. *(Optional)* Merge this hooks-only block into `~/.claude/settings.json` for automatic `PreCompact`, `Stop`, and `SessionStart` hooks (also printable via `handoff-mem install --target claude-code`):
+2. Merge into `~/.claude/settings.json` (`PreCompact` / `Stop` sentinel + `SessionStart` wakeup):
    ```json
    {
      "hooks": {
@@ -139,7 +227,7 @@ command -v handoff-mem-mcp
            "hooks": [
              {
                "type": "command",
-               "command": "handoff-mem status --harness claude-code --role coding --auto-scan --compact-guard"
+               "command": "handoff-mem hook --harness claude-code --event PreCompact --role auto"
              }
            ]
          }
@@ -149,7 +237,7 @@ command -v handoff-mem-mcp
            "hooks": [
              {
                "type": "command",
-               "command": "handoff-mem status --harness claude-code --role coding --auto-scan --status-line"
+               "command": "handoff-mem hook --harness claude-code --event Stop --role auto"
              }
            ]
          }
@@ -159,7 +247,7 @@ command -v handoff-mem-mcp
            "hooks": [
              {
                "type": "command",
-               "command": "handoff-mem search --limit 5 --max-chars 9000"
+               "command": "handoff-mem hook --harness claude-code --event SessionStart --role auto --max-chars 9000"
              }
            ]
          }
@@ -168,57 +256,14 @@ command -v handoff-mem-mcp
    }
    ```
 
-3. *(Optional)* If you cloned the repo, run `./install.sh --target claude-code` (Windows: `.\install.ps1 -Target claude-code`) to install `~/.claude/skills/handoff-mem/SKILL.md`.
-
-</details>
-
-<details open>
-<summary><strong>Cursor (workspace rule + MCP config)</strong></summary>
-
-1. Write `.cursor/rules/handoff-mem.mdc` in your project root (skips if present unless `--force` is passed):
-   ```bash
-   handoff-mem install --target cursor
-   ```
-2. Add the stdio MCP server to `.cursor/mcp.json` (workspace) or `~/.cursor/mcp.json` (global), using the absolute path from Step 2 if inside a `.venv`:
-   ```json
-   {
-     "mcpServers": {
-       "handoff-mem": {
-         "command": "handoff-mem-mcp",
-         "args": []
-       }
-     }
-   }
-   ```
-
 </details>
 
 <details>
-<summary><strong>Antigravity (Skill + mcp_config.json)</strong></summary>
+<summary><strong>Codex CLI (~/.codex/config.toml + hooks.json + Skill)</strong></summary>
 
-1. Install `~/.agents/skills/handoff-mem/SKILL.md` and print the config snippet:
-   ```bash
-   handoff-mem install --target antigravity
-   ```
-2. Merge into `~/.gemini/antigravity/mcp_config.json` (use the absolute path from Step 2 if inside a `.venv`):
-   ```json
-   {
-     "mcpServers": {
-       "handoff-mem": {
-         "command": "handoff-mem-mcp",
-         "args": []
-       }
-     }
-   }
-   ```
-   *(Supports scanning `transcript_full.jsonl` and optional `--spawn` loopback window creation when `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are set locally; degrades safely to the 1-line pointer seed otherwise.)*
+Auto-install writes: `~/.agents/skills/handoff-mem/SKILL.md`, `~/.codex/config.toml` (preserving existing `notify` and plugins), and `~/.codex/hooks.json`.
 
-</details>
-
-<details>
-<summary><strong>Codex CLI (config.toml + 272K tier guard)</strong></summary>
-
-1. Merge into `~/.codex/config.toml` (or project `.codex/config.toml`, also printed by `handoff-mem install --target codex`):
+1. Merge into `~/.codex/config.toml`:
    ```toml
    # handoff-mem: Codex CLI 272K tier protection & MCP server
    model_auto_compact_token_limit = 272000
@@ -227,18 +272,42 @@ command -v handoff-mem-mcp
    command = "handoff-mem-mcp"
    args = []
    ```
-2. *(Optional)* If you cloned the repo, run `./install.sh --target codex` (Windows: `.\install.ps1 -Target codex`) to install `~/.agents/skills/handoff-mem/SKILL.md`.
+2. Merge into `~/.codex/hooks.json`:
+   ```json
+   {
+     "hooks": {
+       "SessionStart": [
+         {
+           "hooks": [
+             {
+               "type": "command",
+               "command": "handoff-mem hook --harness codex --event SessionStart --role auto"
+             }
+           ]
+         }
+       ],
+       "Stop": [
+         {
+           "hooks": [
+             {
+               "type": "command",
+               "command": "handoff-mem hook --harness codex --event Stop --role auto"
+             }
+           ]
+         }
+       ]
+     }
+   }
+   ```
 
 </details>
 
 <details>
-<summary><strong>Cline (custom rules + MCP config)</strong></summary>
+<summary><strong>Cursor (.cursor/rules + mcp.json + hooks.json)</strong></summary>
 
-1. Print the 5-point rule snippet and save it to `.clinerules/handoff-mem.md` (or paste into Cline Custom Instructions):
-   ```bash
-   handoff-mem install --target cline
-   ```
-2. In Cline's MCP Servers settings (`cline_mcp_settings.json`), add the local stdio server:
+Auto-install writes: `.cursor/rules/handoff-mem.mdc`, `.cursor/mcp.json`, `.cursor/hooks.json`.
+
+1. Add stdio MCP to `.cursor/mcp.json`:
    ```json
    {
      "mcpServers": {
@@ -249,37 +318,60 @@ command -v handoff-mem-mcp
      }
    }
    ```
+2. Merge into `.cursor/hooks.json` (official `version: 1` `stop` hook):
+   ```json
+   {
+     "version": 1,
+     "hooks": {
+       "stop": [
+         {
+           "command": "handoff-mem hook --harness cursor --event stop --role auto"
+         }
+       ]
+     }
+   }
+   ```
+
+</details>
+
+<details>
+<summary><strong>Cline (.clinerules/handoff-mem.md + MCP settings)</strong></summary>
+
+Auto-install writes: `.clinerules/handoff-mem.md` (or run `handoff-mem install --target cline --print-only` to paste into Cline Custom Instructions).
+
+Add the local stdio server in Cline's MCP Servers settings (`cline_mcp_settings.json`):
+
+```json
+{
+  "mcpServers": {
+    "handoff-mem": {
+      "command": "handoff-mem-mcp",
+      "args": []
+    }
+  }
+}
+```
 
 </details>
 
 <details>
 <summary><strong>OpenCode (opencode.json local stdio)</strong></summary>
 
-1. Merge into `opencode.json` (also printed by `handoff-mem install --target opencode`; replace `"handoff-mem-mcp"` with the absolute path from Step 2 if inside a `.venv`):
-   ```json
-   {
-     "mcp": {
-       "handoff-mem": {
-         "type": "local",
-         "command": ["handoff-mem-mcp"],
-         "enabled": true
-       }
-     }
-   }
-   ```
-2. *(Optional)* Run `handoff-mem install --target cline` to reuse the 5-point rule prompt.
+Auto-install writes: `opencode.json`. Or merge manually:
 
-</details>
-
-### Step 4: 3-second sanity check
-
-Restart your client, open a fresh chat, and ask:
-
-```text
-Use handoff-mem to check this session's status and search cold memory for any existing records.
+```json
+{
+  "mcp": {
+    "handoff-mem": {
+      "type": "local",
+      "command": ["handoff-mem-mcp"],
+      "enabled": true
+    }
+  }
+}
 ```
 
-Once you see the client call `session_status` and `memory_search` and return structured JSON (`count: 0` on a fresh repo is expected), setup is done.
+</details>
 
 ---
 
@@ -358,14 +450,18 @@ handoff-mem receipt --zoom "./session.jsonl:42" --before 3 --after 3
 
 ### 4. Full local CLI loop and reference
 
-In everyday work, let MCP call the tools for you. To evaluate session pressure and publish a gated handoff directly from your terminal (or inside hooks and scripts), run `status` and `handoff`:
+In everyday work, MCP tools and background `hook` sentinels handle things automatically. To evaluate session pressure and publish a gated handoff from your terminal or scripts, run `status` and `handoff`. With `--auto-scan`, the scanner reads **exact official token usage and compaction counts (`exact`)** across all three major harnesses rather than relying on byte-size heuristics alone:
+
+- **Antigravity**: parses `PLANNER_RESPONSE` (`input_tokens + cache_read_tokens`) and `CHECKPOINT` compactions, excluding archived pre-checkpoint media and internal cache folders;
+- **Claude Code**: parses `message.usage` (including `cache_creation` / `cache_read`) and `compact_boundary` compactions;
+- **Codex CLI**: parses `token_usage_record` / `last_token_usage` and compact events.
 
 <div align="center">
 <img src="assets/cli_demo.svg" alt="Terminal demo showing handoff-mem status returning YELLOW / HANDOFF (zero-loss cold cache swap), followed by handoff-mem handoff passing G1-G5 gates and emitting the Single-Line Pointer Seed" width="100%" />
 </div>
 
 ```bash
-# Evaluate 4D health (pass --auto-scan --harness claude-code to scan live logs)
+# Evaluate 4D health (pass --auto-scan --harness claude-code|antigravity|codex to scan live logs)
 handoff-mem status --role coding --harness claude-code \
   --context-pct 62 --turns 34 --idle-sec 420 --b10-mib 36 --w5-mib 18
 
@@ -386,9 +482,9 @@ handoff-mem handoff --scope default --task-id refactor-1 --role coding --harness
 # 1. Initialize local state dir (.handoff-mem/: config.json, hot/, memory.sqlite3)
 handoff-mem init
 
-# 2. Print or install zero-intrusion harness configs (never overwrites existing global configs)
-handoff-mem install --target claude-code
-# Targets: all | antigravity | claude-code | codex | cursor | cline | opencode
+# 2. Preview auto-detected harness safe merge (--dry-run writes nothing; omit to apply with .bak backups)
+handoff-mem install --target auto --dry-run
+# Targets: auto | all | antigravity | claude-code | codex | cursor | cline | opencode
 
 # 3. Zero-asset four-modality wire simulator (16 screenshots x 25 turns x 5 branches)
 handoff-mem slim --simulate --sim-images 16 --image-mib 1.5 --steps 25 --branches 5 \
@@ -412,27 +508,29 @@ handoff-mem handoff --scope default --task-id refactor-1 --role coding --harness
   --next-step "Add unit tests for supersession lineage" \
   --persist-decisions --clipboard-text
 
-# 7. Check Python/SQLite FTS5 support, optional Pillow, DB integrity, and known client dirs
-handoff-mem doctor
+# 7. Check Python/SQLite FTS5, optional Pillow, DB integrity, 4-harness wiring, and hook self-test
+handoff-mem doctor --test-hook
 ```
 
 </details>
 
-#### 11 CLI subcommands
+#### 13 CLI subcommands
 
 | Command | Purpose |
 |---|---|
+| `handoff-mem setup` | Guided interactive setup wizard: detects installed AI clients, lets you pick targets and hooks, initializes `.handoff-mem/`, and runs `doctor --test-hook`; pass `--yes` / `-y` for non-interactive one-shot setup |
 | `handoff-mem init` | Create `.handoff-mem/` with `config.json`, `hot/`, and SQLite WAL + FTS5 `memory.sqlite3` |
-| `handoff-mem status` | Evaluate 4D policy (`A × F × W5 × Cache TTL`) and return Zone / Action / Phase + status line |
+| `handoff-mem status` | Evaluate 4D policy (`A × F × W5 × Cache TTL`); `--auto-scan` reads exact official tokens & compactions across Antigravity, Claude Code, and Codex CLI |
+| `handoff-mem hook` | Cross-harness fail-open sentinel & `SessionStart` cold-memory wakeup entrypoint (`--harness`, `--event`, `--role`, `--cooldown-sec`, `--no-cooldown`) |
 | `handoff-mem handoff` | Validate G1–G5 on rendered Markdown (`<=150` lines), publish immutable snapshot + ColdDB record + `CURRENT.md`, and emit Pointer Seed (plus optional Antigravity `--spawn`) |
 | `handoff-mem record` | Insert `decision`, `dead_end`, `preference`, `fact`, or `handoff` into `ledger_items` (optional `--supersedes <ID>`) |
 | `handoff-mem search` | L1 search over `ledger_items` (defaults to `status = 'active'` with `0.5^(age/H)` decay; pass `--include-history` to audit history) |
 | `handoff-mem detail` | L2 full expansion by ID (`body`, `receipt_refs`, `metadata`, `supersedes_id`/`superseded_by`, optional `--lineage`) |
 | `handoff-mem receipt` | Live zero-LLM search over local JSONL transcripts emitting `@receipt:<harness>:<session>:L<line>`; `--zoom` takes `<file_path>:<line_number>` |
 | `handoff-mem slim` | Run `--simulate` W5 estimator, or pack local images into one visually readable lossy WebP Q80 / JPEG contact sheet with anonymous `#01` labels |
-| `handoff-mem install` | Zero-intrusion harness setup: installs Antigravity `SKILL.md` / Cursor `.mdc` rule and prints ready-to-copy snippets for all other harnesses |
+| `handoff-mem install` | Auto-detect installed harnesses (`--target auto`), resolve absolute paths, and safely merge configs with `.bak` backups; supports `--interactive`, `--yes`, `--no-hooks`, `--dry-run`, `--print-only`, `--pin-workspace`, `--uninstall` |
 | `handoff-mem mcp` | Start the MCP `2024-11-05` stdio server exposing the 6 orthogonal tools (also available as `handoff-mem-mcp`) |
-| `handoff-mem doctor` | Check Python, SQLite FTS5, optional Pillow, existing DB integrity (`ledger_fts` + lineage), and known local client directories |
+| `handoff-mem doctor` | Check Python, SQLite FTS5, optional Pillow, DB integrity, and 4-harness Skill/Rule + MCP + Hooks wiring; pass `--test-hook` for end-to-end hook self-test |
 
 #### 6 orthogonal MCP tools
 
