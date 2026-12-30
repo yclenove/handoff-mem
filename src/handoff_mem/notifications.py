@@ -478,6 +478,7 @@ class NotificationStore:
 
             drift_notified_epoch = int(prev_meta.get("drift_notified_epoch", -1))
             drift_notified_turns = int(prev_meta.get("drift_notified_turns", -1))
+            advisory_notified_epoch = int(prev_meta.get("advisory_notified_epoch", -1))
             # Prevent sliding-window MODERATE -> NONE -> MODERATE jitter inside the same context_epoch:
             # only allow MODERATE drift watermark to reset after >= 4 new turns OR a new context_epoch.
             drift_debounce_cleared = (
@@ -513,6 +514,7 @@ class NotificationStore:
             # when YELLOW is caused solely by DRIFT_MODERATE_RESTORE (no capacity/freshness/media/etc. yellow signal).
             _non_drift_yellow_codes = {
                 "CAPACITY_YELLOW",
+                "ADVISORY_COMPACT_NEAR",
                 "FRESHNESS_YELLOW",
                 "PAYLOAD_YELLOW",
                 "COMPACT_CHAIN_UNVERIFIED",
@@ -530,16 +532,22 @@ class NotificationStore:
                 drift_only_yellow
                 and _DRIFT_RANK.get(effective_notified_drift, 0) >= _DRIFT_RANK["MODERATE"]
             )
+            advisory_compact_near = "ADVISORY_COMPACT_NEAR" in decision.reason_codes
 
             # 1. Zone upward transitions: GREEN->YELLOW, YELLOW->RED (or direct GREEN->RED)
             if (
                 cur_zone == Zone.YELLOW.value
                 and notified_rank < _ZONE_RANK[Zone.YELLOW.value]
                 and not drift_moderate_debounced
+                and not advisory_compact_near
             ):
                 triggers.append("ZONE_UP_YELLOW")
             elif cur_zone == Zone.RED.value and notified_rank < _ZONE_RANK[Zone.RED.value]:
                 triggers.append("ZONE_UP_RED")
+
+            # 1b. First auto-compaction approaching advisory (once per context_epoch even if 70% YELLOW already fired!)
+            if advisory_compact_near and advisory_notified_epoch != int(context_epoch):
+                triggers.append("FIRST_COMPACT_ADVISORY")
 
             # 2. First crossing of critical_pct (e.g. 95%) in current context_epoch
             if (
@@ -613,8 +621,10 @@ class NotificationStore:
             new_drift = effective_notified_drift
             new_freeze_pending = 1 if (decision.wait_for_safe_checkpoint and decision.handoff_due) else 0
 
+            new_advisory_epoch = advisory_notified_epoch
             if cur_zone == Zone.GREEN.value:
                 new_notified_zone = Zone.GREEN.value
+                new_advisory_epoch = -1
             elif cur_zone != Zone.UNKNOWN.value and cur_rank < _ZONE_RANK.get(new_notified_zone, 0):
                 new_notified_zone = cur_zone
 
@@ -626,6 +636,8 @@ class NotificationStore:
                 if cur_rank > _ZONE_RANK.get(new_notified_zone, 0):
                     new_notified_zone = cur_zone
                 new_notified_epoch = int(context_epoch)
+                if "FIRST_COMPACT_ADVISORY" in triggers:
+                    new_advisory_epoch = int(context_epoch)
                 if "CRITICAL_MILESTONE" in triggers:
                     new_crit_epoch = int(context_epoch)
                 if "NEXT_STEP_OVERFLOW" in triggers:
@@ -649,6 +661,7 @@ class NotificationStore:
                 "last_triggers": triggers,
                 "drift_notified_epoch": new_drift_notified_epoch,
                 "drift_notified_turns": new_drift_notified_turns,
+                "advisory_notified_epoch": new_advisory_epoch,
             }
 
             conn.execute(

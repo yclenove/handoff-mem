@@ -1,4 +1,4 @@
-"""Zero-LLM deterministic local context drift detector (P1-3) for handoff-mem v0.3.0.
+"""Zero-LLM deterministic local context drift detector (P1-3) for handoff-mem v0.3.1.
 
 Scores strictly local, verifiable mutation/execution signals without calling any external LLM:
 - D1 Dead-end relapse: matches ONLY actual mutating actions (whitelisted file-edit paths and
@@ -162,7 +162,7 @@ def _action_matches_specifier(action_norm: str, spec: str) -> bool:
 
 
 def get_active_scopes(db_path: Optional[Union[str, Path]]) -> List[str]:
-    """Return sorted distinct active scope names present in a ColdDB vault."""
+    """Return sorted distinct active scope names present in a ColdDB vault (unbounded DISTINCT query)."""
     if not db_path:
         return []
     path = Path(db_path).expanduser()
@@ -170,8 +170,7 @@ def get_active_scopes(db_path: Optional[Union[str, Path]]) -> List[str]:
         return []
     try:
         with ColdDB(path) as db:
-            items = db.search(query="", include_history=False, limit=100)
-            return sorted({str(it.scope or "default") for it in items})
+            return db.list_active_scopes()
     except Exception:
         return []
 
@@ -305,7 +304,7 @@ def evaluate_drift(
     if d3_score > 0:
         reason_codes.append("DRIFT_UNVERIFIED_COMPACT")
 
-    # D4 & D5 are strictly diagnostic-only in v0.3.0 (never inflate total score or push RED)
+    # D4 & D5 are strictly diagnostic-only in v0.3.1 (never inflate total score or push RED)
     diagnostics: Dict[str, Any] = {
         "d4_recent_correction_count": int(recent_correction_count or 0),
         "d5_response_bloat_ratio": response_bloat_ratio,

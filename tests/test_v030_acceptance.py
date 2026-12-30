@@ -425,7 +425,13 @@ def test_gate_10_codex_runtime_258400_beats_fallback_and_no_cross_session_fallba
     assert dec_a.effective_context_limit == 258_400
     assert dec_a.window_source == "runtime"
     assert dec_a.effective_context_pct == pytest.approx(87.07, abs=0.05)
-    assert dec_a.zone == Zone.RED
+    # v0.3.1: Compact 0 under default balanced softens 87% to first-compact advisory; strict/post-compact triggers RED!
+    assert dec_a.zone == Zone.YELLOW
+    assert "ADVISORY_COMPACT_NEAR" in dec_a.reason_codes
+    dec_a_strict, _, _ = evaluate_runtime_session(
+        scan=scan_a, workspace=ws, home_dir=home, call_overrides={"preset": "strict"}
+    )
+    assert dec_a_strict.zone == Zone.RED
     assert dec_a.diagnostics.get("ignored_legacy_codex_managed_limit") is True
 
     # Bug #3 fix: requesting a missing session_id must return `{}` and NEVER read log_a!
@@ -758,7 +764,10 @@ def test_gate_16_12_sessions_same_workspace_role_mute_snooze_config_v2_and_parit
         cdir = tmp_path / "brain" / sid
         _write_jsonl(
             cdir / ".system_generated" / "logs" / "transcript.jsonl",
-            [{"type": "PLANNER_RESPONSE", "model": "gemini-4-neon", "input_tokens": 460_000, "cache_read_tokens": 0}],
+            [
+                {"type": "CHECKPOINT", "id": f"cp-{sid}", "content": "# Resuming from a compaction\nPrior compact"},
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-neon", "input_tokens": 460_000, "cache_read_tokens": 0},
+            ],
         )
 
     def _hook(sid: str) -> Dict[str, Any]:
@@ -1682,9 +1691,17 @@ def test_audit_s0_3_hook_message_alignment_compact_blocked_wait_safe_yellow_red(
     assert "authoritative" in msg_blk.lower()
     assert "handoff_create" not in msg_blk
 
-    # 4. RED + WAIT_SAFE (Freeze Zone) -> do NOT abort mid-step!
+    # 4. RED + WAIT_SAFE (Freeze Zone, post-compaction RED) -> do NOT abort mid-step!
     dec_wait = evaluate_session(
-        SessionMetrics(role="coding", harness="antigravity", model_name="gemini-4-neon", context_tokens=460_000, freeze=True)
+        SessionMetrics(
+            role="coding",
+            harness="antigravity",
+            model_name="gemini-4-neon",
+            context_tokens=460_000,
+            full_compact_count=1,
+            compact_verified=True,
+            freeze=True,
+        )
     )
     assert dec_wait.zone == Zone.RED and dec_wait.phase == Phase.WAIT_SAFE
     msg_wait = _build_alert_message(
@@ -1697,9 +1714,17 @@ def test_audit_s0_3_hook_message_alignment_compact_blocked_wait_safe_yellow_red(
     assert "Freeze Zone" in msg_wait
     assert "do NOT cut mid-atom" in msg_wait
 
-    # 5. RED + HANDOFF (not frozen) -> explicitly offers handoff_create & handoff-mem spawn
+    # 5. RED + HANDOFF (not frozen, post-compaction RED) -> explicitly offers handoff_create & handoff-mem spawn
     dec_red = evaluate_session(
-        SessionMetrics(role="coding", harness="antigravity", model_name="gemini-4-neon", context_tokens=460_000, freeze=False)
+        SessionMetrics(
+            role="coding",
+            harness="antigravity",
+            model_name="gemini-4-neon",
+            context_tokens=460_000,
+            full_compact_count=1,
+            compact_verified=True,
+            freeze=False,
+        )
     )
     msg_red = _build_alert_message(
         decision=dec_red,
@@ -1755,23 +1780,23 @@ def test_audit_s1_2_hysteresis_red_yellow_red_reenotify_and_drift_debounce(tmp_p
     - DRIFT_MODERATE debounce: MODERATE -> NONE -> MODERATE within <4 turns in same epoch stays silent;
       escalating to HIGH OR waiting >=4 turns OR entering new context_epoch re-enables alert!
     """
-    # 1. Exact 5% hysteresis sequence
-    d1 = evaluate_session(SessionMetrics(role="coding", harness="antigravity", model_name="gemini-4-neon", context_pct=86.0))
+    # 1. Exact 5% hysteresis sequence (post-compaction RED threshold at 85%)
+    d1 = evaluate_session(SessionMetrics(role="coding", harness="antigravity", model_name="gemini-4-neon", context_pct=86.0, full_compact_count=1, compact_verified=True))
     assert d1.zone == Zone.RED
-    d2 = evaluate_session(SessionMetrics(role="coding", harness="antigravity", model_name="gemini-4-neon", context_pct=82.0, previous_zone=d1.zone.value))
+    d2 = evaluate_session(SessionMetrics(role="coding", harness="antigravity", model_name="gemini-4-neon", context_pct=82.0, full_compact_count=1, compact_verified=True, previous_zone=d1.zone.value))
     assert d2.zone == Zone.RED
-    d3 = evaluate_session(SessionMetrics(role="coding", harness="antigravity", model_name="gemini-4-neon", context_pct=79.0, previous_zone=d2.zone.value))
+    d3 = evaluate_session(SessionMetrics(role="coding", harness="antigravity", model_name="gemini-4-neon", context_pct=79.0, full_compact_count=1, compact_verified=True, previous_zone=d2.zone.value))
     assert d3.zone == Zone.YELLOW
-    d4 = evaluate_session(SessionMetrics(role="coding", harness="antigravity", model_name="gemini-4-neon", context_pct=67.0, previous_zone=d3.zone.value))
+    d4 = evaluate_session(SessionMetrics(role="coding", harness="antigravity", model_name="gemini-4-neon", context_pct=67.0, full_compact_count=1, compact_verified=True, previous_zone=d3.zone.value))
     assert d4.zone == Zone.YELLOW
-    d5 = evaluate_session(SessionMetrics(role="coding", harness="antigravity", model_name="gemini-4-neon", context_pct=64.0, previous_zone=d4.zone.value))
+    d5 = evaluate_session(SessionMetrics(role="coding", harness="antigravity", model_name="gemini-4-neon", context_pct=64.0, full_compact_count=1, compact_verified=True, previous_zone=d4.zone.value))
     assert d5.zone == Zone.GREEN
 
     # 2. RED -> UNKNOWN (preserves RED baseline) -> 82% stays RED; then 79% drops to YELLOW -> 86% re-alerts RED!
     ws = tmp_path / "ws"
     ws.mkdir()
     store = NotificationStore(resolve_notification_db_path(ws, home_dir=tmp_path))
-    dec_red = evaluate_session(SessionMetrics(role="coding", harness="antigravity", model_name="gemini-4-neon", context_pct=86.0))
+    dec_red = evaluate_session(SessionMetrics(role="coding", harness="antigravity", model_name="gemini-4-neon", context_pct=86.0, full_compact_count=1, compact_verified=True))
     n1 = store.evaluate_and_commit(workspace=ws, harness="antigravity", session_id="s-hyst", decision=dec_red, now=1000.0)
     assert n1.should_emit is True and "ZONE_UP_RED" in n1.triggers
 

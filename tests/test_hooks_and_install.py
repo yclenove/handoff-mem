@@ -515,13 +515,14 @@ def test_e2e_6_codex_exact_usage_cursor_followup_and_cli_context_limit_passthrou
     assert cdx_scan2.telemetry_confidence == "exact"
     assert cdx_scan2.estimated_context_tokens == 109_961
 
-    # 3. Cursor stop hook returns followup_message when capacity RED (180K/200K = 90%) & loop_count==0
+    # 3. Cursor stop hook returns followup_message on post-compaction capacity RED (180K/200K = 90%) & loop_count==0
     cur_ws = tmp_path / "cur_ws"
     cur_ws.mkdir()
     cur_jsonl = tmp_path / "cursor_red.jsonl"
     _write_jsonl(
         cur_jsonl,
         [
+            {"type": "system", "subtype": "compact_boundary"},
             {"type": "user", "message": {"role": "user", "content": "next"}},
             {
                 "type": "assistant",
@@ -957,17 +958,17 @@ def test_antigravity_preinvocation_skips_disk_scan_when_invocation_num_gt_1(
     assert run_hook_event("antigravity", dict(base_payload, invocationNum=5), home_dir=tmp_path) == {}
     assert scan_calls == 0
 
-    # invocationNum=1 -> scans once and emits RED alert
+    # invocationNum=1 -> scans once and emits alert (first-compact advisory at Compact 0)
     out1 = run_hook_event("antigravity", dict(base_payload, invocationNum=1), home_dir=tmp_path)
     assert scan_calls == 1
-    assert "[RED]" in out1["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "FIRST_COMPACT_ADVISORY" in out1["injectSteps"][0]["systemMessage"]["systemMessage"]
 
     # Explicit no_cooldown=True still allows forced testing even when invocationNum=2
     out_forced = run_hook_event(
         "antigravity", dict(base_payload, invocationNum=2), no_cooldown=True, home_dir=tmp_path
     )
     assert scan_calls == 2
-    assert "[RED]" in out_forced["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "first compact advisory" in out_forced["injectSteps"][0]["systemMessage"]["systemMessage"]
 
 
 def test_install_pin_workspace_flag_opt_in_for_global_hooks(tmp_path: Path) -> None:
@@ -1348,7 +1349,7 @@ def test_s1_4_s1_6_s2_2_s2_3_s2_4_hooks_scanners_receipts_and_cli_regressions(
     assert sc_cdx.estimated_turns == 1
     assert sc_cdx.total_user_turns == 1
 
-    # S1-4 & S2-2 & S2-4: Codex hook matches exact session_id file (240K/272K = 88.2% RED), uses Stop-tailored wording, and guards stop_hook_active/subagent
+    # S1-4 & S2-2 & S2-4: Codex hook matches exact session_id file (240K/272K = 88.2% first-compact advisory), uses Stop-tailored wording, and guards stop_hook_active/subagent
     ws = tmp_path / "ws"
     ws.mkdir()
     cdx_alert = run_hook_event(
@@ -1357,7 +1358,7 @@ def test_s1_4_s1_6_s2_2_s2_3_s2_4_hooks_scanners_receipts_and_cli_regressions(
         no_cooldown=True,
         home_dir=cdx_home,
     )
-    assert "[RED]" in cdx_alert["systemMessage"]
+    assert "FIRST_COMPACT_ADVISORY" in cdx_alert["systemMessage"]
     assert "do NOT re-answer" in cdx_alert["systemMessage"]
 
     assert (

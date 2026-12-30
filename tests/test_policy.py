@@ -78,12 +78,14 @@ def test_scenario_3_many_media_with_reliable_file_id_stays_green() -> None:
 
 
 def test_scenario_4_coding_refactor_red_with_freeze_enters_wait_safe() -> None:
-    """Scenario 4: Heavy coding refactor hits RED (>=85%) while Freeze=True -> WAIT_SAFE, no mid-refactor cut."""
+    """Scenario 4: Heavy coding refactor hits RED (>=85% post-compact) while Freeze=True -> WAIT_SAFE, no mid-refactor cut."""
     metrics = SessionMetrics(
         role="coding",
         harness="claude-code",
         effective_turns=82,
         context_pct=86.0,
+        full_compact_count=1,
+        compact_verified=True,
         freeze=True,
         freeze_reason="multi-file interface migration",
     )

@@ -30,6 +30,8 @@ CONFIG_PRESETS: Dict[str, Dict[str, Any]] = {
         "critical_pct": 90.0,
         "hysteresis_pct": 5.0,
         "notifications": True,
+        "compaction.first_compact_advisory": False,
+        "notifications.locale": "auto",
     },
     "balanced": {
         "yellow_pct": 70.0,
@@ -37,6 +39,8 @@ CONFIG_PRESETS: Dict[str, Dict[str, Any]] = {
         "critical_pct": 95.0,
         "hysteresis_pct": 5.0,
         "notifications": True,
+        "compaction.first_compact_advisory": True,
+        "notifications.locale": "auto",
     },
     "relaxed": {
         "yellow_pct": 80.0,
@@ -44,6 +48,8 @@ CONFIG_PRESETS: Dict[str, Dict[str, Any]] = {
         "critical_pct": 97.0,
         "hysteresis_pct": 5.0,
         "notifications": True,
+        "compaction.first_compact_advisory": True,
+        "notifications.locale": "auto",
     },
     "silent": {
         "yellow_pct": 70.0,
@@ -51,6 +57,8 @@ CONFIG_PRESETS: Dict[str, Dict[str, Any]] = {
         "critical_pct": 95.0,
         "hysteresis_pct": 5.0,
         "notifications": False,
+        "compaction.first_compact_advisory": True,
+        "notifications.locale": "auto",
     },
 }
 
@@ -75,7 +83,9 @@ _HARNESS_NORM_ALIASES: Dict[str, str] = {
 }
 
 _SNAPSHOT_ROLE_RE = re.compile(r"^\s*[-*]?\s*role\s*:\s*([A-Za-z0-9_-]+)", re.IGNORECASE | re.MULTILINE)
+_SNAPSHOT_SCOPE_RE = re.compile(r"^\s*[-*]?\s*scope\s*:\s*([A-Za-z0-9._-]+)", re.IGNORECASE | re.MULTILINE)
 _SNAPSHOT_SESSION_RE = re.compile(r"^\s*[-*]?\s*source_session\s*:\s*(\S+)", re.IGNORECASE | re.MULTILINE)
+_SNAPSHOT_TARGET_SESSION_RE = re.compile(r"^\s*[-*]?\s*target_session\s*:\s*(\S+)", re.IGNORECASE | re.MULTILINE)
 
 
 class ConfigError(ValueError):
@@ -113,6 +123,9 @@ class ResolvedPolicy:
     scope_source: str = ""
     harness_default: str = "antigravity"
     cache_ttl_source: str = ""
+    first_compact_advisory: bool = True
+    notification_locale: str = "auto"
+    session_binding: Optional[Dict[str, Any]] = None
     explain: Dict[str, str] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
 
@@ -286,7 +299,10 @@ def _set_nested_key(target: Dict[str, Any], dotted_key: str, value: Any) -> None
     cur = target
     for part in parts[:-1]:
         nxt = cur.get(part)
-        if not isinstance(nxt, dict):
+        if isinstance(nxt, bool) and part == "notifications":
+            nxt = {"enabled": nxt}
+            cur[part] = nxt
+        elif not isinstance(nxt, dict):
             nxt = {}
             cur[part] = nxt
         cur = nxt
@@ -412,29 +428,63 @@ def _apply_rules_with_conflict_check(
     return resolved
 
 
-def _lookup_role_from_handoff_snapshots(workspace: Path, session_id: str) -> Optional[str]:
+def _lookup_binding_from_cold_db(
+    workspace: Path,
+    session_id: str,
+    *,
+    db_path: Optional[Union[str, Path]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Read-only lookup of `handoff_sessions` target_session binding in ColdDB (never creates DB if absent)."""
     if not session_id:
         return None
+    candidate = Path(db_path).expanduser() if db_path is not None else (workspace / ".handoff-mem" / "memory.sqlite3")
+    if not candidate.exists():
+        return None
+    try:
+        from handoff_mem.cold_db import ColdDB
+
+        with ColdDB(candidate) as db:
+            return db.get_session_binding(session_id, include_source_fallback=True)
+    except Exception:
+        return None
+
+
+def _lookup_identity_from_handoff_snapshots(
+    workspace: Path,
+    session_id: str,
+) -> Tuple[Optional[str], Optional[str], str]:
+    """Fallback snapshot scan returning (role, scope, match_kind) preferring target_session over source_session."""
+    if not session_id:
+        return None, None, ""
     hot_dir = workspace / ".handoff-mem" / "hot"
     if not hot_dir.exists():
-        return None
+        return None, None, ""
+    source_fallback: Optional[Tuple[Optional[str], Optional[str]]] = None
     for md in hot_dir.rglob("CURRENT.md"):
         try:
             text = md.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
+        rm = _SNAPSHOT_ROLE_RE.search(text)
+        scm = _SNAPSHOT_SCOPE_RE.search(text)
+        role_val = rm.group(1).strip().lower() if rm else None
+        scope_val = scm.group(1).strip() if scm else None
+        tm = _SNAPSHOT_TARGET_SESSION_RE.search(text)
+        if tm and tm.group(1).strip() == session_id:
+            return role_val, scope_val, "target_session"
         sm = _SNAPSHOT_SESSION_RE.search(text)
-        if sm and sm.group(1).strip() == session_id:
-            rm = _SNAPSHOT_ROLE_RE.search(text)
-            if rm:
-                return rm.group(1).strip().lower()
-    return None
+        if sm and sm.group(1).strip() == session_id and source_fallback is None:
+            source_fallback = (role_val, scope_val)
+    if source_fallback is not None:
+        return source_fallback[0], source_fallback[1], "source_session"
+    return None, None, ""
 
 
 def resolve_effective_policy(
     *,
     workspace: Optional[Union[str, Path]] = None,
     home_dir: Optional[Union[str, Path]] = None,
+    db_path: Optional[Union[str, Path]] = None,
     harness: str = "",
     model_name: str = "",
     mode: str = "",
@@ -442,7 +492,7 @@ def resolve_effective_policy(
     session_id: str = "",
     call_overrides: Optional[Dict[str, Any]] = None,
 ) -> ResolvedPolicy:
-    """Resolve v2 policy across all 5 config layers + 6-level `role=auto` + per-session scope binding."""
+    """Resolve v2 policy across all 5 config layers + target_session binding + 6-level `role=auto`."""
     ws = Path(workspace).expanduser().resolve() if workspace is not None else Path.cwd().resolve()
     global_path = default_global_config_path(home_dir)
     ws_path = default_workspace_config_path(ws)
@@ -493,6 +543,8 @@ def resolve_effective_policy(
         "critical_pct": preset_vals["critical_pct"],
         "hysteresis_pct": preset_vals["hysteresis_pct"],
         "notifications": preset_vals["notifications"],
+        "notifications.locale": preset_vals.get("notifications.locale", "auto"),
+        "compaction.first_compact_advisory": preset_vals.get("compaction.first_compact_advisory", True),
         "billing_mode": "auto",
         "cache_ttl_policy": "",
         "cache_ttl_sec": None,
@@ -519,19 +571,62 @@ def resolve_effective_policy(
         "session": session_id,
     }
 
+    def _apply_flat_entry(k: str, v: Any, src: str) -> None:
+        if k == "notifications.enabled":
+            vals["notifications"] = bool(v)
+            explain["notifications"] = src
+            return
+        if k == "first_compact_advisory":
+            vals["compaction.first_compact_advisory"] = bool(v)
+            explain["compaction.first_compact_advisory"] = src
+            return
+        if k == "notification_locale":
+            vals["notifications.locale"] = str(v or "auto").strip().lower()
+            explain["notifications.locale"] = src
+            return
+        vals[k] = v
+        explain[k] = src
+
     for cfg_obj, layer_name in ((global_cfg, "global"), (ws_cfg, "workspace")):
         if isinstance(cfg_obj.get("defaults"), dict):
             for k, v in _flatten_nested_settings(cfg_obj["defaults"]).items():
                 if k == "role":
                     continue
-                vals[k] = v
-                explain[k] = f"{layer_name}:defaults"
+                _apply_flat_entry(k, v, f"{layer_name}:defaults")
         rule_vals = _apply_rules_with_conflict_check(cfg_obj.get("rules"), match_ctx, layer_name)
         for k, (v, src) in rule_vals.items():
             if k == "role":
                 continue
-            vals[k] = v
-            explain[k] = src
+            _apply_flat_entry(k, v, src)
+
+    # Check persistent target_session binding in ColdDB + snapshot fallback with strict priority:
+    #   db target_session > snapshot target_session > db source_session > snapshot source_session (S1-8)
+    db_binding = _lookup_binding_from_cold_db(ws, session_id, db_path=db_path) if session_id else None
+    db_kind = str(db_binding.get("match_kind") or "") if db_binding else ""
+    snap_role: Optional[str] = None
+    snap_scope: Optional[str] = None
+    snap_match_kind = ""
+    if session_id and db_kind != "target_session":
+        snap_role, snap_scope, snap_match_kind = _lookup_identity_from_handoff_snapshots(ws, session_id)
+
+    # Apply bound scope by strict target_session-first priority (explicit session override & call_arg still win below)
+    bound_scope_val = ""
+    bound_scope_src = ""
+    if db_binding and db_kind == "target_session" and db_binding.get("scope"):
+        bound_scope_val = str(db_binding["scope"]).strip()
+        bound_scope_src = "handoff_binding:target_session"
+    elif snap_scope and snap_match_kind == "target_session":
+        bound_scope_val = snap_scope
+        bound_scope_src = "handoff_snapshot:target_session"
+    elif db_binding and db_binding.get("scope"):
+        bound_scope_val = str(db_binding["scope"]).strip()
+        bound_scope_src = f"handoff_binding:{db_kind or 'source_session'}"
+    elif snap_scope:
+        bound_scope_val = snap_scope
+        bound_scope_src = f"handoff_snapshot:{snap_match_kind or 'source_session'}"
+    if bound_scope_val:
+        vals["scope"] = bound_scope_val
+        explain["scope"] = bound_scope_src
 
     for cfg_obj, layer_name in ((global_cfg, "global"), (ws_cfg, "workspace")):
         sess_map = cfg_obj.get("sessions")
@@ -539,16 +634,14 @@ def resolve_effective_policy(
             for k, v in _flatten_nested_settings(sess_map[session_id]).items():
                 if k in ("role", "preset"):
                     continue
-                vals[k] = v
-                explain[k] = f"{layer_name}:session[{session_id}]"
+                _apply_flat_entry(k, v, f"{layer_name}:session[{session_id}]")
 
     for k, v in call_flat.items():
         if k in ("role", "preset") or v is None:
             continue
-        vals[k] = v
-        explain[k] = "call_arg"
+        _apply_flat_entry(k, v, "call_arg")
 
-    # 6-level `role=auto` resolution
+    # 6-level `role=auto` resolution (strictly: db target_session > snapshot target_session > db source_session > snapshot source_session)
     role = "unresolved"
     role_source = "fallback:unresolved"
     call_role = str(call_flat.get("role") or "").strip().lower()
@@ -564,10 +657,18 @@ def resolve_effective_policy(
                 if sr and sr != "auto":
                     found_role = (sr, f"{layer_name}:session[{session_id}]")
                     break
-        if found_role is None and session_id:
-            snap_role = _lookup_role_from_handoff_snapshots(ws, session_id)
-            if snap_role and snap_role != "auto":
-                found_role = (snap_role, "handoff_snapshot")
+        if found_role is None and db_binding is not None and db_kind == "target_session":
+            br = str(db_binding.get("role") or "").strip().lower()
+            if br and br not in ("auto", "unresolved"):
+                found_role = (br, "handoff_binding:target_session")
+        if found_role is None and snap_role and snap_match_kind == "target_session" and snap_role not in ("auto", "unresolved"):
+            found_role = (snap_role, "handoff_snapshot:target_session")
+        if found_role is None and db_binding is not None:
+            br = str(db_binding.get("role") or "").strip().lower()
+            if br and br not in ("auto", "unresolved"):
+                found_role = (br, f"handoff_binding:{db_kind or 'source_session'}")
+        if found_role is None and snap_role and snap_role not in ("auto", "unresolved"):
+            found_role = (snap_role, f"handoff_snapshot:{snap_match_kind or 'source_session'}")
         if found_role is None and session_id:
             for cfg_obj, layer_name in ((ws_cfg, "workspace"), (global_cfg, "global")):
                 hp = cfg_obj.get("host_profiles")
@@ -595,6 +696,10 @@ def resolve_effective_policy(
     eff_cache_ttl_src = explain.get("cache_ttl_policy", "") if vals.get("cache_ttl_policy") else explain.get("cache_ttl_sec", "")
     if eff_cache_ttl_src.startswith("preset:"):
         eff_cache_ttl_src = ""
+
+    raw_loc = str(vals.get("notifications.locale") or "auto").strip().lower()
+    if raw_loc not in ("auto", "zh", "en"):
+        raw_loc = "auto"
 
     return ResolvedPolicy(
         preset=preset_name,
@@ -632,6 +737,9 @@ def resolve_effective_policy(
         scope_source=explain.get("scope", "") if str(vals.get("scope") or "").strip() else "",
         harness_default=_normalize_harness_key(str(vals.get("harness") or "antigravity")),
         cache_ttl_source=eff_cache_ttl_src,
+        first_compact_advisory=bool(vals.get("compaction.first_compact_advisory", True)),
+        notification_locale=raw_loc,
+        session_binding=db_binding,
         explain=explain,
         warnings=warnings,
     )
@@ -824,6 +932,33 @@ def validate_configs(
         p_name = cfg.get("preset", "balanced")
         if p_name not in CONFIG_PRESETS:
             errors.append(f"{label} config has unknown preset {p_name!r}.")
+
+        def _validate_setting_block(flat: Dict[str, Any], where: str) -> None:
+            for fk in ("compaction.first_compact_advisory", "first_compact_advisory"):
+                if fk in flat and not isinstance(flat[fk], bool):
+                    errors.append(
+                        f"{label} config {where}.{fk} must be a boolean (got {flat[fk]!r})."
+                    )
+            for lk in ("notifications.locale", "notification_locale"):
+                if lk in flat:
+                    lv = flat[lk]
+                    if not isinstance(lv, str) or lv.strip().lower() not in ("auto", "zh", "en"):
+                        errors.append(
+                            f"{label} config {where}.{lk} must be one of 'auto', 'zh', 'en' (got {lv!r})."
+                        )
+            for nk in ("notifications", "notifications.enabled"):
+                if nk in flat and not isinstance(flat[nk], bool):
+                    errors.append(
+                        f"{label} config {where}.{nk} must be a boolean (got {flat[nk]!r})."
+                    )
+
+        if isinstance(cfg.get("defaults"), dict):
+            _validate_setting_block(_flatten_nested_settings(cfg["defaults"]), "defaults")
+        if isinstance(cfg.get("sessions"), dict):
+            for sid_k, s_obj in cfg["sessions"].items():
+                if isinstance(s_obj, dict):
+                    _validate_setting_block(_flatten_nested_settings(s_obj), f"sessions[{sid_k}]")
+
         rules = cfg.get("rules")
         if rules is not None:
             if not isinstance(rules, list):
@@ -838,7 +973,9 @@ def validate_configs(
                     if not norm_m:
                         errors.append(f"{label} config rule[{idx}] has empty 'match' clause.")
                         continue
-                    parsed_rules.append((idx, len(norm_m), norm_m, _flatten_nested_settings(r["set"])))
+                    flat_s = _flatten_nested_settings(r["set"])
+                    _validate_setting_block(flat_s, f"rule[{idx}].set")
+                    parsed_rules.append((idx, len(norm_m), norm_m, flat_s))
 
                 # S1-3 fix: pairwise check ALL rules with equal specificity whose match clauses can overlap!
                 for i in range(len(parsed_rules)):

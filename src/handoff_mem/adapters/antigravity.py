@@ -1,6 +1,6 @@
 """Native adapter for Antigravity brain directories and local product.v1.ConversationService takeover.
 
-v0.3.0 upgrades:
+v0.3.1 upgrades:
 - Verified Antigravity Gemini 4 Neon working window (512,000); unverified models stay UNKNOWN (never guess 1M).
 - 7-class CHECKPOINT parser: only real `# Resuming from a compaction` (or summary replacement metadata)
   increments `full_compact_count`, opens a new `context_epoch`, and clears pre-compaction exact tokens;
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import statistics
 import time
 import urllib.error
@@ -33,6 +34,8 @@ from handoff_mem.adapters.base import (
     SessionScanResult,
     compute_idle_sec,
     count_max_repeated_recent,
+    detect_text_language,
+    extract_handoff_pointer_from_text,
     extract_json_or_dict,
     format_hook_command,
     normalize_tool_command,
@@ -174,6 +177,15 @@ def _classify_antigravity_checkpoint(obj: Dict[str, Any]) -> str:
     return CompactionKind.CHECKPOINT_ONLY.value
 
 
+_AGY_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+
+
+def _strip_antigravity_user_wrapper(text: str) -> str:
+    """Extract inner `<USER_REQUEST>` body when present so host-injected rules do not skew language detection."""
+    m = _AGY_USER_REQUEST_RE.search(text or "")
+    return m.group(1).strip() if m else (text or "").strip()
+
+
 def _extract_antigravity_d2_calls(obj: Dict[str, Any]) -> Tuple[List[str], List[Tuple[str, str]]]:
     """Strictly extract ONLY whitelisted edit-file paths and pending shell commands from PLANNER_RESPONSE.
 
@@ -268,6 +280,9 @@ def _parse_antigravity_transcript(transcript_path: Path) -> Dict[str, Any]:
     recent_correction_count = 0
     output_token_history: List[int] = []
     calibration_candidates: List[Dict[str, Any]] = []
+    detected_handoff_id = ""
+    detected_handoff_snapshot = ""
+    detected_language = ""
 
     try:
         with transcript_path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -292,9 +307,24 @@ def _parse_antigravity_transcript(transcript_path: Path) -> Dict[str, Any]:
                     user_turns_since_cp += 1
                     utxt = _flatten_text_field(obj.get("content") or obj.get("text") or obj.get("user_input")).strip()
                     if utxt:
+                        inner_utxt = _strip_antigravity_user_wrapper(utxt)
+                        # Step-0 auto-binding detection on first 3 user turns
+                        if total_user_turns <= 3 and not detected_handoff_id:
+                            hid, snap = extract_handoff_pointer_from_text(inner_utxt)
+                            if not hid and not snap and inner_utxt != utxt:
+                                hid, snap = extract_handoff_pointer_from_text(utxt)
+                            if hid or snap:
+                                detected_handoff_id = hid
+                                detected_handoff_snapshot = snap
+                        # S2-6: Detect user language strictly from inner <USER_REQUEST> body when wrapped
+                        lang_hint = detect_text_language(inner_utxt)
+                        if lang_hint == "zh":
+                            detected_language = "zh"
+                        elif lang_hint and not detected_language:
+                            detected_language = lang_hint
                         # S0-5: USER_INPUT prose NEVER feeds D1 dead-end matching (diagnostic D4 only)
-                        low_u = utxt.lower()
-                        if len(utxt) <= 120 and any(h in low_u for h in _SHORT_CORRECTION_HINTS):
+                        low_u = inner_utxt.lower()
+                        if len(inner_utxt) <= 120 and any(h in low_u for h in _SHORT_CORRECTION_HINTS):
                             recent_correction_count += 1
                     continue
 
@@ -475,6 +505,9 @@ def _parse_antigravity_transcript(transcript_path: Path) -> Dict[str, Any]:
             "recent_correction_count": 0,
             "response_bloat_ratio": None,
             "calibration_candidates": [],
+            "detected_handoff_id": "",
+            "detected_handoff_snapshot": "",
+            "detected_language": "",
         }
 
     if has_typed_rows:
@@ -515,6 +548,9 @@ def _parse_antigravity_transcript(transcript_path: Path) -> Dict[str, Any]:
         "recent_correction_count": recent_correction_count,
         "response_bloat_ratio": bloat_ratio,
         "calibration_candidates": calibration_candidates,
+        "detected_handoff_id": detected_handoff_id,
+        "detected_handoff_snapshot": detected_handoff_snapshot,
+        "detected_language": detected_language,
     }
 
 
@@ -623,6 +659,9 @@ def scan_antigravity_session(
             "recent_correction_count": 0,
             "response_bloat_ratio": None,
             "calibration_candidates": [],
+            "detected_handoff_id": "",
+            "detected_handoff_snapshot": "",
+            "detected_language": "",
         }
 
     image_count = 0
@@ -753,6 +792,9 @@ def scan_antigravity_session(
         response_bloat_ratio=parsed["response_bloat_ratio"],
         calibration_candidates=list(parsed["calibration_candidates"]),
         has_telemetry=has_telemetry,
+        detected_handoff_id=str(parsed.get("detected_handoff_id") or ""),
+        detected_handoff_snapshot=str(parsed.get("detected_handoff_snapshot") or ""),
+        detected_language=str(parsed.get("detected_language") or ""),
     )
 
 

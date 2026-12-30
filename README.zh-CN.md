@@ -134,11 +134,12 @@ args = []
 
 ## 为什么选它
 
-| 维度 | 常见单客户端记忆 / 压缩插件 | `handoff-mem v0.3.0` |
+| 维度 | 常见单客户端记忆 / 压缩插件 | `handoff-mem v0.3.1` |
 |---|---|---|
 | **运行形态** | 常需后台守护进程、独立服务或向量库 | **纯 Python 3.9+ 标准库 + 单文件 SQLite（WAL + FTS5），零守护进程** |
 | **废方案防复活** | 旧方案讨论最长、词频高，相似度检索容易捞回 | **四态状态机（`active / superseded / retracted / expired`）+ `[DEAD_END]`，默认只搜现行决策** |
-| **窗口与提醒** | 盲猜 1M 上限、靠固定秒数估缓存、红区每轮复读 | **真实 `Harness × Model` 窗口（如 Neon `512K`）、无依据直报 `UNKNOWN`、SQLite 状态跃迁零复读** |
+| **窗口与提醒** | 盲猜 1M 上限、靠固定秒数估缓存、红区每轮复读 | **真实 `Harness × Model` 窗口（Neon `512K`）、首压温和告知 vs 二压红灯、地道中文提醒、SQLite 跃迁去重** |
+| **防开新窗变笨** | 新窗忘目录、丢纠偏默契、满屏公文或跨部门串台 | **`handoff-v2` 自然语言交接 + 自动 `Artifact Trail` + `target_session` 绑定 + 多部门 Scope-First 零串台** |
 | **多图流量** | 只盯视觉 Token 进度条，不管 Base64 原图重传 | **`slim` 本地拼编号 WebP 接触表，实测省 `96.9%` 流量** |
 | **客户端覆盖** | 多绑定单个客户端 | **7 款工具共用一套冷库：Antigravity / Claude Code / Codex / Cursor / Cline / OpenCode + DSH 插件** |
 
@@ -156,25 +157,27 @@ args = []
 | “拍板用 SQLite WAL，把旧的 JSON 方案替掉” | `memory_record`（`supersedes_id`） | 写新决策并单事务把旧记录标为 `superseded`，退出默认检索 |
 | “后台 HTTP 守护进程走不通，记成禁区” | `memory_record`（`dead_end`） | 写 `[DEAD_END / 禁区]` 警示，同步喂给本地防漂移检查 |
 | “上周那个迁移报错原话是什么？” | `receipt_search` | 零 LLM 扫描本地 JSONL，返回精确行号 `@receipt:...` |
-| “开个新窗口继续干，出交接单” | `handoff_create` | 过 G1–G5 落盘 ≤150 行快照，输出 1 行口令与 `spawn_command` |
+| “开个新窗口继续干，出交接单” | `handoff_create` | 过 G1–G5 与硬约束对账，落盘自然语言 `handoff-v2`（≤150 行、含活跃目录轨迹与可选浏览器现场），输出解绑版 1 行口令与 `spawn_command` |
 
-新开空白窗口，粘贴这一行回车即可接棒：
+新开空白窗口，粘贴这一行回车即可接棒（Step 0 自动绑定 `target_session` 角色与部门作用域、不重复全文重读宿主已加载的全局规则，接班确认后自然退出交接流程正常协作）：
 
 ```text
-[handoff-mem] Resume task=refactor-1 role=coding: read .handoff-mem/hot/default/refactor-1/snapshots/ho-refactor-1-1-79c1c0.md (sha256:791afec56713), verify live repo/state before mutating, do not re-propose dead ends, and execute ONLY Next Step: Add unit tests for supersession lineage
+[handoff-mem] Resume task=refactor-1 role=coding handoff_id=ho-refactor-1-1-79c1c0：请先读取结构化交接单 .handoff-mem/hot/default/refactor-1/snapshots/ho-refactor-1-1-79c1c0.md（sha256:791afec56713）并核实实时现场，宿主已自动加载的全局规则（如 GEMINI.md/CLAUDE.md/AGENTS.md）无需重复全文重读，详细制度按需再查；切勿重走已否决路线。先完成本次接班确认并推进起步动作：补齐替代链单测；就绪后即结束交接流程，随后按用户当前要求自然协作。
 ```
 
-在 **Antigravity** 中可直接跑 `handoff-mem spawn --snapshot <快照路径> --title "Refactor v2" --pin auto --retire mark`（或 `archive` / `unpin-only` / `none`）：只继承原已置顶窗口的置顶状态，先经回环 `GetConversation` 确认新窗成功再退位旧窗，**永不删旧窗**。
+在 **Antigravity** 中可直接跑 `handoff-mem spawn --snapshot <快照路径> --title "Refactor v2" --pin auto --retire mark`（或 `archive` / `unpin-only` / `none`）：自动将新窗 ID 绑定进 SQLite `handoff_sessions` 继承角色与作用域、只继承原已置顶窗口的置顶状态、先经回环 `GetConversation` 确认新窗成功再退位旧窗，**永不删旧窗**。手工粘贴换窗可执行 `handoff-mem bind --handoff-id <id> --session <id>`。
 
-所有阈值和隔离用 4 条 Config v2 命令掌控（4 档预设统一 5% 迟滞恢复）：
+所有阈值、提醒语种与隔离用 Config v2 命令掌控（4 档预设统一 5% 迟滞恢复）：
 
 ```bash
-handoff-mem config preset balanced                        # strict 60/75/90 · balanced 70/85/95 · relaxed 80/90/97 · silent
-handoff-mem config show --explain                         # 逐行显示每个阈值、窗口、角色来自哪一层
+handoff-mem config preset balanced                                  # strict 60/75/90 · balanced 70/85/95 · relaxed 80/90/97 · silent
+handoff-mem config set notifications.locale auto                    # auto | zh | en（中文对话自动说地道平实中国话）
+handoff-mem config set compaction.first_compact_advisory true       # 首压逼近 85% 温和告知；二压 / ops / critic / 95% 正式亮红灯
+handoff-mem config show --explain                                   # 逐行显示每个阈值、窗口、角色来自哪一层
 # 非 Antigravity 终端（Claude Code / Codex / Cursor 或普通终端）需显式传 --session <id> 或设 HANDOFF_MEM_SESSION_ID=<id>
-handoff-mem config snooze 2h                              # 单会话暂停提醒（也支持 30m / 1d / 10t，或 config mute on|off）
+handoff-mem config snooze 2h                                        # 单会话暂停提醒（也支持 30m / 1d / 10t，或 config mute on|off）
 handoff-mem config set role orchestrator --session current
-handoff-mem config set scope studio-a --session current   # 多工作室共享工作区隔离，防串台
+handoff-mem config set scope studio-a --session current             # 多工作室共享工作区隔离，防串台
 ```
 
 ### 2. 贴图前跑一行 `slim`，省 96.9% 流量
@@ -213,7 +216,7 @@ handoff-mem receipt "migration" --path ~/.claude/projects
 ### 4. 真实终端输出与完整参考
 
 <div align="center">
-<img src="assets/cli_demo.svg" alt="handoff-mem v0.3.0 真实终端输出：status（Neon 512K 窗口 71.3% YELLOW 与诚实 Cache HIT/UNKNOWN）、config show 与 G1-G5 交接及 spawn 命令" width="100%" />
+<img src="assets/cli_demo.svg" alt="handoff-mem v0.3.1 真实终端输出：status（Neon 512K 窗口 71.3% YELLOW 与诚实 Cache HIT/UNKNOWN）、config show 与 G1-G5 交接及 spawn 命令" width="100%" />
 </div>
 
 ```bash
@@ -225,16 +228,17 @@ handoff-mem status --auto-scan --verify-compact
 ```
 
 <details>
-<summary><strong>展开查看全量 15 个 CLI 子命令与 6 个正交 MCP 工具（协议 2024-11-05）</strong></summary>
+<summary><strong>展开查看全量 16 个 CLI 子命令与 6 个正交 MCP 工具（协议 2024-11-05）</strong></summary>
 
 | CLI 子命令 | 作用 |
 |---|---|
 | `setup` | 交互式安装向导（探测客户端、勾选 Hook、初始化并跑 `doctor --test-hook`）；`--yes` 非交互 |
 | `init` | 初始化 `.handoff-mem/`、Config v2 `config.json`、`hot/` 与 SQLite WAL + FTS5 `memory.sqlite3` |
-| `status` | 统一 v0.3.0 评估（有效窗口 / 诚实 Cache / 7 类压缩 / 本地漂移 / `--auto-scan` / `--verify-compact`） |
+| `status` | 统一 v0.3.1 评估（有效窗口 / 首压温和 vs 二压红灯 / 诚实 Cache / 7 类压缩 / 漂移 / `--auto-scan` / `--verify-compact`） |
 | `config` | Config v2 管理：`show`（`--explain`/`--check`）、`preset`、`set`、`unset`、`snooze`、`mute` |
-| `handoff` | 过 G1–G5 落盘 ≤150 行快照与 `CURRENT.md`，输出 Pointer Seed 与 `spawn_command` |
-| `spawn` | Antigravity 回环一键接棒（`--pin auto\|always\|never`、`--retire mark\|archive\|unpin-only\|none`） |
+| `handoff` | 过 G1–G5 与硬约束对账，落盘自然语言 `handoff-v2`（≤150 行、`--scan-path` 自动提目录轨迹、可选 4 行浏览器现场），输出解绑口令与 `spawn_command` |
+| `spawn` | Antigravity 回环一键接棒（`--pin auto\|always\|never`、`--retire mark\|archive\|unpin-only\|none`），自动绑定 `target_session` |
+| `bind` | 手工粘贴换窗后绑定 `target_session` 与 `handoff_id` / `--snapshot`，自动继承角色与部门作用域 |
 | `record` | 写入 `decision / dead_end / preference / fact / handoff`（支持 `--supersedes <ID>`） |
 | `search` | L1 现行活跃检索（半衰期衰减，`--include-history` 查历史） |
 | `detail` | 按 ID 展开 L2 完整内容与 `--lineage` 替代链 |
@@ -257,14 +261,15 @@ handoff-mem status --auto-scan --verify-compact
 </details>
 
 <details>
-<summary><strong>展开查看 v0.3.0 治理引擎、架构图、Mermaid 决策流与 7 类角色 Profile</strong></summary>
+<summary><strong>展开查看 v0.3.1 治理引擎、架构图、Mermaid 决策流与 7 类角色 Profile</strong></summary>
 
-- **诚实有效窗口**：独立跟踪宿主窗口 `C`、自动压缩线 `A` 与用户预算 `B`（`W = min_known(C, A, B)`），来源按 `manual > runtime > host_config > preset > unknown` 标注；仅内置核实预设（如 Neon `512K`、Claude Code `400K/200K`、Codex 运行时自报回落 `272K`、Cursor `200K`），未核实模型报 `UNKNOWN`；`subscription` 订阅模式关闭 API 长上下文加价提醒。
+- **诚实有效窗口与首压温和策略**：独立跟踪宿主窗口 `C`、自动压缩线 `A` 与用户预算 `B`（`W = min_known(C, A, B)`），来源按 `manual > runtime > host_config > preset > unknown` 标注；`balanced`/`relaxed` 下普通非高危会话首次逼近 85%（`Compact 0`）仅发一次温和告知（`FIRST_COMPACT_ADVISORY`），二压逼近 85%、`ops`/`critic` 高危角色、实测重图、重度漂移、下步溢出或跨过 95% 时正式亮红灯。
+- **Scope-First 零串台与 `handoff-v2` 抗笨快照**：`handoff_sessions` 通过 `spawn` / `bind` / Step-0 自动识别持久化绑定新窗 `target_session` 的角色与部门；多部门共享库中未绑定窗口 `SessionStart` 严格静默不串台；`handoff-v2` 聚焦用户真实诉求、程序化 `Artifact Trail`、无凭据 4 行浏览器现场、纠偏原话对与“摘要不自造授权”边界。
 - **诚实 Cache**：严格分离上次事实 `last_request`（`HIT / MISS / UNKNOWN`）与下次预测 `forecast`；`idle_sec` 只锚定最近一次模型回复，有服务端 `expires_at` 才报硬 `WARM`；区分 `inclusive`（OpenAI/Codex）与 `disjoint`（Anthropic/Antigravity）；`cache_read == 0` 记 `MISS`；`GREEN` 永不因缓存变冷催换窗。
 - **7 类 `CHECKPOINT` 与媒体证据**：普通保存点 `CHECKPOINT_ONLY` 永不拉红；全量压缩先清旧 Token 进入 `COMPACT_PENDING → UNKNOWN`，核对后 `--verify-compact` 清零恢复；`W5` 区分 `measured / estimated / potential`，目录态 `potential` 绝不强推 `RED`。
 
 <div align="center">
-<img src="assets/architecture_4d.svg" alt="handoff-mem v0.3.0 策略引擎、热温冷三层本地记忆与 7 端架构图" width="100%" />
+<img src="assets/architecture_4d.svg" alt="handoff-mem v0.3.1 策略引擎、热温冷三层本地记忆与 7 端架构图" width="100%" />
 </div>
 
 ```mermaid
@@ -278,7 +283,9 @@ flowchart TD
     Q2 -- "否" --> Q3{"遥测缺失或 COMPACT_PENDING?"}
     Q3 -- "是" --> UNK["UNKNOWN · WATCH · KEEP (不伪造 GREEN)"]
     Q3 -- "否" --> Q4{"硬红线: 容量>=red(5%迟滞) / 下步超限 / 已核实媒体红线 / 漂移>=65?"}
-    Q4 -- "是" --> RED
+    Q4 -- "是" --> Q4A{"符合首压温和告知? (Compact 0, 非 ops/critic, <95%, 无下步溢出/媒体/漂移红线)"}
+    Q4A -- "是 (balanced/relaxed)" --> ADV["YELLOW · WATCH · KEEP (FIRST_COMPACT_ADVISORY 温和告知)"]
+    Q4A -- "否 (Compact>=1 / ops / critic / 95%)" --> RED
     Q4 -- "否" --> Q5{"黄区压力: 容量>=yellow / 漂移35-64 / 未复核压缩 / 新鲜度 / 媒体黄区?"}
     Q5 -- "漂移 35-64" --> RST["YELLOW · WATCH · RESTORE (推 5 行锚点卡原地拉回)"]
     Q5 -- "其他黄区" --> YEL["YELLOW · KEEP / TRIM / 8-Gate COMPACT"]

@@ -191,16 +191,23 @@ def test_immutable_snapshot_anti_overwrite_and_repair_current(tmp_path: Path) ->
 
 
 def test_no_silent_truncation_of_critical_handoff_items(tmp_path: Path) -> None:
-    """S0-13 regression: critical decisions/prohibitions are never silently sliced away."""
+    """S0-13 regression: critical decisions/prohibitions are never silently sliced away in v2 or v1."""
     hi = _valid_handoff_input(tmp_path)
     hi.locked_decisions = [{"id": f"D-{i:03d}", "decision": f"Locked rule #{i}"} for i in range(1, 13)]
     hi.prohibitions = [f"Never violate redline #{i}" for i in range(1, 11)]
     md = render_handoff_markdown(hi)
-    # Every single decision (#12) and prohibition (#10) must be present — zero silent dropping!
-    assert "D-012" in md
+    # In handoff-v2: every decision (#12) and prohibition (#10) is preserved in natural prose without bureaucratic D-012/X-010 walls!
     assert "Locked rule #12" in md
-    assert "X-010" in md
     assert "Never violate redline #10" in md
+    assert "D-012" not in md
+    assert "X-010" not in md
+
+    # Legacy handoff-v1 continues rendering explicit IDs cleanly for backwards compatibility
+    hi.schema_version = "handoff-v1"
+    md_v1 = render_handoff_markdown(hi)
+    assert "D-012" in md_v1
+    assert "X-010" in md_v1
+    hi.schema_version = "handoff-v2"
 
     # If too many items push rendered Markdown over 150 lines, G1 explicitly rejects instead of dropping items
     hi.locked_decisions = [{"id": f"D-{i:03d}", "decision": f"Rule {i}"} for i in range(1, 145)]

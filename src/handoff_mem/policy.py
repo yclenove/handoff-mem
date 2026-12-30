@@ -1,4 +1,4 @@
-"""Pure-function v0.3.0 session governance engine (Capacity x Flow x Media Evidence x Honest Cache x Compaction x Drift).
+"""Pure-function v0.3.1 session governance engine (Capacity x Flow x Media Evidence x Honest Cache x Compaction x Drift).
 
 Design invariants:
 - Pure deterministic function (`evaluate_session`) — zero filesystem writes or side effects.
@@ -555,7 +555,7 @@ def _format_status_line(
 
 
 # ---------------------------------------------------------------------------
-# Main Pure-Function v0.3.0 Governance Engine
+# Main Pure-Function v0.3.1 Governance Engine
 # ---------------------------------------------------------------------------
 
 
@@ -969,30 +969,6 @@ def evaluate_session(
             f"({metrics.quality_hard_limit_tokens:,})."
         )
 
-    # Capacity primary axis with 5% hysteresis recovery (applies to YELLOW recovery from BOTH YELLOW and RED!)
-    prev_z = (metrics.previous_zone or "").strip().upper()
-    eff_red_threshold = red_pct - hysteresis_pct if prev_z == Zone.RED.value else red_pct
-    eff_yellow_threshold = (
-        yellow_pct - hysteresis_pct if prev_z in (Zone.YELLOW.value, Zone.RED.value) else yellow_pct
-    )
-
-    capacity_red = u is not None and (
-        u >= eff_red_threshold
-        or (projected_pct is not None and projected_pct >= 95.0 and u >= yellow_pct)
-    )
-    capacity_yellow = u is not None and u >= eff_yellow_threshold
-
-    if capacity_red:
-        hard_red = True
-        reason_codes.append("CAPACITY_RED")
-        if u is not None and u >= critical_pct:
-            reason_codes.append("CRITICAL_MILESTONE")
-        reasons.append(
-            f"Context utilization reached RED ({u:.1f}% >= {eff_red_threshold:.0f}% threshold"
-            + (f", {remaining_tokens / 1000.0:.1f}K remaining" if remaining_tokens is not None else "")
-            + ")."
-        )
-
     # Media payload pressure (strictly gated by media_evidence_level: directory-only `potential` NEVER forces RED!)
     payload_y = (
         metrics.b10_mib >= policy.b10_yellow_mib or me >= policy.me_yellow
@@ -1021,6 +997,59 @@ def evaluate_session(
             f"Local context drift reached HIGH (score={drift.score}, dead_ends={len(drift.dead_end_hits)}, "
             f"loops={drift.repeated_edit_or_cmd_count}, unverified_compacts={unverified_compacts})."
         )
+
+    # Capacity primary axis with 5% hysteresis recovery + v0.3.1 first-compaction advisory softening
+    prev_z = (metrics.previous_zone or "").strip().upper()
+    eff_red_threshold = red_pct - hysteresis_pct if prev_z == Zone.RED.value else red_pct
+    eff_yellow_threshold = (
+        yellow_pct - hysteresis_pct if prev_z in (Zone.YELLOW.value, Zone.RED.value) else yellow_pct
+    )
+
+    capacity_red = u is not None and (
+        u >= eff_red_threshold
+        or (projected_pct is not None and projected_pct >= 95.0 and u >= yellow_pct)
+    )
+    capacity_yellow = u is not None and u >= eff_yellow_threshold
+
+    eff_first_compact_advisory = (
+        metrics.preset_name != "strict"
+        if metrics.first_compact_advisory is None
+        else bool(metrics.first_compact_advisory)
+    )
+    is_high_risk_role = policy.name in ("ops", "critic")
+    advisory_compact_near = False
+
+    if capacity_red:
+        can_soften_first_compact = (
+            eff_first_compact_advisory
+            and full_compacts == 0
+            and unverified_compacts == 0
+            and not is_high_risk_role
+            and not hard_red
+            and not (u is not None and u >= critical_pct)
+            and not (u is not None and u >= 100.0)
+        )
+        if can_soften_first_compact:
+            advisory_compact_near = True
+            reason_codes.append("ADVISORY_COMPACT_NEAR")
+            reasons.append(
+                f"First auto-compaction approaching ({u:.1f}% >= {eff_red_threshold:.0f}% threshold"
+                + (f", {remaining_tokens / 1000.0:.1f}K remaining" if remaining_tokens is not None else "")
+                + ", Compact 0): advisory notice only (not forcing RED)."
+            )
+            suggestions.append(
+                "For important milestones, consider a structured handoff now; ordinary chat can continue through host first compaction."
+            )
+        else:
+            hard_red = True
+            reason_codes.append("CAPACITY_RED")
+            if u is not None and u >= critical_pct:
+                reason_codes.append("CRITICAL_MILESTONE")
+            reasons.append(
+                f"Context utilization reached RED ({u:.1f}% >= {eff_red_threshold:.0f}% threshold"
+                + (f", {remaining_tokens / 1000.0:.1f}K remaining" if remaining_tokens is not None else "")
+                + ")."
+            )
 
     # 6. RED zone dispatch (Freeze Zone protection -> WAIT_SAFE)
     if hard_red:
@@ -1079,7 +1108,9 @@ def evaluate_session(
         if metrics.unverified_cross_day_state:
             reasons.append("Cross-day state has not been re-verified.")
 
-    if capacity_yellow and u is not None:
+    if advisory_compact_near:
+        is_yellow = True
+    elif capacity_yellow and u is not None:
         is_yellow = True
         reason_codes.append("CAPACITY_YELLOW")
         rem_part = f", {remaining_tokens / 1000.0:.1f}K remaining" if remaining_tokens is not None else ""
@@ -1181,6 +1212,14 @@ def evaluate_session(
                 Action.TRIM,
                 Phase.WATCH,
                 hint="refresh live state",
+            )
+
+        if advisory_compact_near:
+            return _finish(
+                Zone.YELLOW,
+                Action.KEEP,
+                Phase.WATCH,
+                hint="first compact advisory",
             )
 
         # In YELLOW with explicit API billing & cold/likely-cold cache, mention handoff gently

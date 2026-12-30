@@ -13,6 +13,8 @@ from handoff_mem.adapters.base import (
     SessionScanResult,
     compute_idle_sec,
     count_max_repeated_recent,
+    detect_text_language,
+    extract_handoff_pointer_from_text,
     format_hook_command,
     normalize_tool_command,
     normalize_tool_path,
@@ -77,6 +79,10 @@ def scan_claude_session(
     pending_cmds: Dict[str, str] = {}
     recent_texts: List[str] = []
     calibration_candidates: List[Dict[str, Any]] = []
+    detected_handoff_id = ""
+    detected_handoff_snapshot = ""
+    detected_language = ""
+    real_user_msg_count = 0
     non_empty_lines = 0
 
     with path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -184,6 +190,40 @@ def scan_claude_session(
             if rtype == "user":
                 total_user_turns += 1
                 active_turns += 1
+                # S2-6: Skip isMeta and pure tool_result rows when counting the first 3 real user messages
+                is_meta_row = bool(obj.get("isMeta"))
+                u_content = msg.get("content")
+                u_text_parts: List[str] = []
+                is_only_tool_result = False
+                if isinstance(u_content, str):
+                    u_text_parts.append(u_content)
+                elif isinstance(u_content, list):
+                    has_tr = False
+                    for blk in u_content:
+                        if not isinstance(blk, dict):
+                            continue
+                        bt = str(blk.get("type", "")).lower()
+                        if bt == "text":
+                            t = blk.get("text")
+                            if isinstance(t, str) and t.strip():
+                                u_text_parts.append(t)
+                        elif bt == "tool_result":
+                            has_tr = True
+                    if has_tr and not u_text_parts:
+                        is_only_tool_result = True
+                u_joined = "\n".join(u_text_parts).strip()
+                if u_joined and not is_meta_row and not is_only_tool_result:
+                    real_user_msg_count += 1
+                    if real_user_msg_count <= 3 and not detected_handoff_id:
+                        hid, snap = extract_handoff_pointer_from_text(u_joined)
+                        if hid or snap:
+                            detected_handoff_id = hid
+                            detected_handoff_snapshot = snap
+                    lang_hint = detect_text_language(u_joined)
+                    if lang_hint == "zh":
+                        detected_language = "zh"
+                    elif lang_hint and not detected_language:
+                        detected_language = lang_hint
             elif rtype == "assistant" and not is_synthetic:
                 active_turns += 1
 
@@ -320,6 +360,9 @@ def scan_claude_session(
         recent_texts=recent_texts[-12:],
         calibration_candidates=calibration_candidates,
         has_telemetry=bool(non_empty_lines > 0),
+        detected_handoff_id=detected_handoff_id,
+        detected_handoff_snapshot=detected_handoff_snapshot,
+        detected_language=detected_language,
     )
 
 

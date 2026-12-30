@@ -1,4 +1,4 @@
-"""Core data models for handoff-mem v0.3.0 governance, telemetry, cache evidence, compaction, and drift."""
+"""Core data models for handoff-mem v0.3.1 governance, telemetry, cache evidence, compaction, and drift."""
 
 from __future__ import annotations
 
@@ -173,7 +173,7 @@ class HarnessCapabilities:
 
 @dataclass
 class SessionMetrics:
-    """Unified telemetry snapshot fed into the v0.3.0 governance engine."""
+    """Unified telemetry snapshot fed into the v0.3.1 governance engine."""
 
     role: str = "coding"
     harness: str = "antigravity"
@@ -275,6 +275,8 @@ class SessionMetrics:
     hysteresis_pct: float = 5.0
     previous_zone: Optional[str] = None
     notifications_enabled: bool = True
+    notification_locale: str = "auto"
+    first_compact_advisory: Optional[bool] = None
     api_price_tier_tokens: Optional[int] = None
 
     dead_end_hits: List[Dict[str, Any]] = field(default_factory=list)
@@ -306,7 +308,7 @@ class CompactGuardResult:
 
 @dataclass
 class PolicyDecision:
-    """Structured output of the v0.3.0 governance engine (backward compatible with v0.2.0 fields)."""
+    """Structured output of the v0.3.1 governance engine (backward compatible with v0.2.0 fields)."""
 
     zone: Zone
     action: Action
@@ -327,7 +329,7 @@ class PolicyDecision:
     wait_for_safe_checkpoint: bool = False
     handoff_due: bool = False
 
-    # v0.3.0 enriched structured telemetry & provenance
+    # v0.3.x enriched structured telemetry & provenance
     effective_context_limit: Optional[int] = None
     remaining_tokens: Optional[int] = None
     tokens_to_red: Optional[int] = None

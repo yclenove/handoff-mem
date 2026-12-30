@@ -1,4 +1,4 @@
-"""Command-line interface for handoff-mem (v0.3.0)."""
+"""Command-line interface for handoff-mem (v0.3.1)."""
 
 from __future__ import annotations
 
@@ -71,12 +71,16 @@ from handoff_mem.policy import HARNESS_PRESETS, ROLE_POLICIES
 from handoff_mem.receipts import search_receipts, zoom_receipt
 from handoff_mem.runtime import build_spawn_command, evaluate_runtime_session
 
-_SNAP_TITLE_RE = re.compile(r"^#\s+Handoff:\s*(.+)$", re.MULTILINE)
+_SNAP_TITLE_RE = re.compile(r"^#\s+(?:Handoff:|交接单：)\s*(.+)$", re.MULTILINE)
 _SNAP_FIELD_RE = {
+    "handoff_id": re.compile(r"^handoff_id:\s*(.+)$", re.MULTILINE),
+    "scope": re.compile(r"^scope:\s*(.+)$", re.MULTILINE),
     "task_id": re.compile(r"^task_id:\s*(.+)$", re.MULTILINE),
     "role": re.compile(r"^role:\s*(.+)$", re.MULTILINE),
     "source_session": re.compile(r"^source_session:\s*(.+)$", re.MULTILINE),
-    "next_step": re.compile(r"^-\s*Action:\s*(.+)$", re.MULTILINE),
+    "workspace": re.compile(r"^workspace:\s*(.+)$", re.MULTILINE),
+    "lang": re.compile(r"^lang:\s*(.+)$", re.MULTILINE),
+    "next_step": re.compile(r"^-\s*(?:Action:|Next step:|接班第一步：)\s*(.+)$", re.MULTILINE),
 }
 
 
@@ -577,6 +581,52 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
             opt, _, why = r.partition("::")
             rejected.append({"id": f"R-{i:03d}", "option": opt.strip(), "reason": why.strip()})
         prefs = [{"text": p, "scope": "task", "confirmed": False} for p in (args.preference or [])]
+        corrections: List[Dict[str, str]] = []
+        for raw_c in (getattr(args, "correction", None) or []):
+            raw_c_str = str(raw_c or "").strip()
+            if not raw_c_str:
+                continue
+            if raw_c_str.startswith("{"):
+                try:
+                    parsed_c = json.loads(raw_c_str)
+                except json.JSONDecodeError as exc:
+                    msg = f"Invalid JSON for --correction: {exc.msg} (pos {exc.pos})"
+                    if args.json:
+                        _print_json({"error": msg})
+                    else:
+                        print(f"Handoff error: {msg}", file=sys.stderr)
+                    return 2
+                if not isinstance(parsed_c, dict):
+                    msg = "Invalid JSON for --correction: expected a JSON object"
+                    if args.json:
+                        _print_json({"error": msg})
+                    else:
+                        print(f"Handoff error: {msg}", file=sys.stderr)
+                    return 2
+                corrections.append(parsed_c)
+            else:
+                parts = [p.strip() for p in raw_c_str.split("::")]
+                entry: Dict[str, str] = {"user_quote": parts[0]}
+                if len(parts) > 1 and parts[1]:
+                    entry["wrong_attempt"] = parts[1]
+                if len(parts) > 2 and parts[2]:
+                    entry["user_correction"] = parts[2]
+                if len(parts) > 3 and parts[3]:
+                    entry["rule"] = parts[3]
+                if len(parts) > 4 and parts[4]:
+                    entry["applies_when"] = parts[4]
+                corrections.append(entry)
+
+        browser_state: Optional[Dict[str, str]] = None
+        bs_map = {
+            "active_url": (getattr(args, "browser_url", None) or "").strip(),
+            "profile_auth_state": (getattr(args, "browser_auth", None) or "").strip(),
+            "ui_step_and_side_effects": (getattr(args, "browser_step", None) or "").strip(),
+            "key_finding": (getattr(args, "browser_finding", None) or "").strip(),
+        }
+        if any(bs_map.values()):
+            browser_state = {k: v for k, v in bs_map.items() if v}
+
         hi = HandoffInput(
             scope=args.scope,
             task_id=args.task_id,
@@ -598,6 +648,14 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
             preferences=prefs,
             style_anchors=list(args.style_anchor or []),
             receipt_refs=list(args.receipt or []),
+            schema_version=getattr(args, "schema_version", "handoff-v2") or "handoff-v2",
+            lang=getattr(args, "lang", "auto") or "auto",
+            user_intent=(getattr(args, "user_intent", None) or "").strip(),
+            acceptance_criteria=list(getattr(args, "acceptance", None) or []),
+            browser_state=browser_state,
+            correction_traces=corrections,
+            no_corrections_recorded=bool(getattr(args, "no_corrections", False)),
+            scan_path=getattr(args, "scan_path", None),
         )
 
     try:
@@ -651,6 +709,25 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
             pin_mode=eff_pin,
             source_retire=eff_retire,
         )
+        # P0-1: Auto-bind newly spawned conversation_id as target_session in ColdDB
+        new_cid = str((spawn_info or {}).get("conversation_id") or "").strip()
+        if new_cid and not args.dry_run:
+            try:
+                with ColdDB(db_path) as db:
+                    binding = db.bind_handoff_session(
+                        handoff_id=result.handoff_id,
+                        target_session=new_cid,
+                        source_session=hi.source_session,
+                        workspace=hi.workspace or str(Path.cwd()),
+                        scope=hi.scope,
+                        role=hi.role,
+                        task_id=hi.task_id,
+                    )
+                    spawn_info["session_bound"] = True
+                    spawn_info["binding"] = binding
+            except Exception as exc:
+                spawn_info["session_bound"] = False
+                spawn_info["bind_warning"] = str(exc)
 
     if args.json:
         payload = result.to_dict()
@@ -672,6 +749,18 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
             conv_id = spawn_info.get("conversation_id", "")
             extra = f" -> conversation_id={conv_id} (pinned={spawn_info.get('pinned')})" if conv_id else ""
             print(f"spawn_status: {status_msg}{extra}")
+        if result.constraint_reconciliation:
+            missing_c = result.constraint_reconciliation.get("missing_constraints") or []
+            if missing_c:
+                print(
+                    f"[WARN] Constraint reconciliation found {len(missing_c)} active scope constraint(s) "
+                    "not explicitly referenced in this handoff:"
+                )
+                for item in missing_c:
+                    cid = item.get("id", "?")
+                    ckind = item.get("kind", "")
+                    ctitle = item.get("title", "")
+                    print(f"  - #{cid} [{ckind}] {ctitle}")
         if result.preference_card:
             print("\n" + result.preference_card)
         print("\nSingle-Line Pointer Seed:")
@@ -685,42 +774,54 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
                     task_id=hi.task_id,
                     role=hi.role,
                     next_step=hi.next_step,
+                    handoff_id=result.handoff_id,
+                    lang=result.lang,
                 )
             )
     return 0
 
 
-def _parse_snapshot_for_spawn(snapshot_path: Path) -> Dict[str, str]:
+def _parse_snapshot_for_spawn(snapshot_path: Path, *, apply_defaults: bool = True) -> Dict[str, str]:
     raw_bytes = snapshot_path.read_bytes()
     sha256 = hashlib.sha256(raw_bytes).hexdigest()
     text = raw_bytes.decode("utf-8", errors="replace")
     meta: Dict[str, str] = {"sha256": sha256}
     tm = _SNAP_TITLE_RE.search(text)
-    meta["title"] = tm.group(1).strip() if tm else f"Handoff: {snapshot_path.stem}"
+    meta["title"] = tm.group(1).strip() if tm else (f"Handoff: {snapshot_path.stem}" if apply_defaults else "")
     for key, pat in _SNAP_FIELD_RE.items():
         m = pat.search(text)
         meta[key] = m.group(1).strip() if m else ""
-    if not meta["task_id"]:
-        meta["task_id"] = snapshot_path.stem
-    if not meta["role"]:
-        meta["role"] = "coding"
-    if not meta["next_step"]:
-        meta["next_step"] = "Read the handoff snapshot, verify live state, and continue."
+    if apply_defaults:
+        if not meta["task_id"]:
+            meta["task_id"] = snapshot_path.stem
+        if not meta["role"]:
+            meta["role"] = "coding"
+        if not meta["next_step"]:
+            meta["next_step"] = "Read the handoff snapshot, verify live state, and continue."
     return meta
+
+
+def _infer_workspace_from_snapshot(snapshot_path: Path, snap_meta: Dict[str, str]) -> Optional[str]:
+    ws_meta = (snap_meta.get("workspace") or "").strip()
+    if ws_meta and ws_meta != ".":
+        try:
+            ws_p = Path(ws_meta).expanduser()
+            if ws_p.exists() and ws_p.is_dir():
+                return str(ws_p.resolve())
+        except OSError:
+            pass
+    for parent in snapshot_path.parents:
+        if parent.name == ".handoff-mem":
+            return str(parent.parent.resolve())
+    return None
 
 
 def _cmd_spawn(args: argparse.Namespace) -> int:
     ws_arg = _get_workspace(args)
-    pol = resolve_effective_policy(
-        workspace=ws_arg,
-        home_dir=getattr(args, "home_dir", None),
-        harness="antigravity",
-    )
-    eff_pin = args.pin or pol.spawn_pin_mode
-    eff_retire = args.retire or pol.spawn_source_retire
-
     seed_prompt = args.seed or ""
     title = args.title or ""
+    snap_meta: Dict[str, str] = {}
+    snap_meta_raw: Dict[str, str] = {}
     if args.snapshot:
         snap_path = Path(args.snapshot).expanduser().resolve()
         if not snap_path.exists():
@@ -730,7 +831,20 @@ def _cmd_spawn(args: argparse.Namespace) -> int:
             else:
                 print(f"Error: {msg}", file=sys.stderr)
             return 2
-        snap_meta = _parse_snapshot_for_spawn(snap_path)
+        snap_meta_raw = _parse_snapshot_for_spawn(snap_path, apply_defaults=False)
+        snap_meta = dict(snap_meta_raw)
+        if not snap_meta.get("title"):
+            snap_meta["title"] = f"Handoff: {snap_path.stem}"
+        if not snap_meta.get("task_id"):
+            snap_meta["task_id"] = snap_path.stem
+        if not snap_meta.get("role"):
+            snap_meta["role"] = "coding"
+        if not snap_meta.get("next_step"):
+            snap_meta["next_step"] = "Read the handoff snapshot, verify live state, and continue."
+        if ws_arg is None:
+            inferred_ws = _infer_workspace_from_snapshot(snap_path, snap_meta_raw)
+            if inferred_ws:
+                ws_arg = inferred_ws
         if not title:
             title = f"Handoff: {snap_meta['title']}" if not snap_meta["title"].startswith("Handoff:") else snap_meta["title"]
         if not seed_prompt:
@@ -740,7 +854,19 @@ def _cmd_spawn(args: argparse.Namespace) -> int:
                 task_id=snap_meta["task_id"],
                 role=snap_meta["role"],
                 next_step=snap_meta["next_step"],
+                handoff_id=snap_meta.get("handoff_id", ""),
+                lang=snap_meta.get("lang", "auto") or "auto",
             )
+
+    pol = resolve_effective_policy(
+        workspace=ws_arg,
+        home_dir=getattr(args, "home_dir", None),
+        db_path=_get_db(args),
+        harness="antigravity",
+    )
+    eff_pin = args.pin or pol.spawn_pin_mode
+    eff_retire = args.retire or pol.spawn_source_retire
+
     if not seed_prompt:
         msg = "Provide --snapshot <path> or --seed <prompt>."
         if args.json:
@@ -770,6 +896,30 @@ def _cmd_spawn(args: argparse.Namespace) -> int:
             print(f"Spawn error: {exc}", file=sys.stderr)
         return 1
 
+    # P0-1: Auto-bind newly created takeover conversation_id -> (scope, role, task_id, handoff_id) in ColdDB
+    new_cid = str(res.get("conversation_id") or "").strip()
+    if new_cid and not res.get("dry_run") and snap_meta_raw.get("handoff_id"):
+        db_path, _ = resolve_default_paths(workspace=ws_arg, db=_get_db(args))
+        if db_path.exists() or _get_db(args):
+            try:
+                with ColdDB(db_path) as db:
+                    binding = db.bind_handoff_session(
+                        handoff_id=snap_meta_raw["handoff_id"],
+                        target_session=new_cid,
+                        source_session=snap_meta_raw.get("source_session") or str(args.source_id or ""),
+                        workspace=ws_arg or str(Path.cwd()),
+                        scope=snap_meta_raw.get("scope", ""),
+                        role=snap_meta_raw.get("role", ""),
+                        task_id=snap_meta_raw.get("task_id", ""),
+                    )
+                    res["session_bound"] = True
+                    res["bound_scope"] = binding["scope"]
+                    res["bound_role"] = binding["role"]
+                    res["binding"] = binding
+            except Exception as exc:
+                res["session_bound"] = False
+                res["bind_warning"] = str(exc)
+
     if args.json:
         _print_json(res)
     else:
@@ -777,16 +927,98 @@ def _cmd_spawn(args: argparse.Namespace) -> int:
             print(f"[DRY-RUN] Ready to spawn '{res['title']}' via {res['create_endpoint']}")
             print(f"  pin_mode={res['pin_mode']} | source_retire={res['source_retire']} | configured={res['configured']}")
         else:
+            bind_txt = (
+                f" | bound={res.get('bound_role')}/{res.get('bound_scope')}"
+                if res.get("session_bound")
+                else ""
+            )
             print(
                 f"[{res.get('spawn_status', 'spawned')}] conversation_id={res.get('conversation_id')} | "
                 f"pinned={res.get('pinned')} | verified={res.get('new_window_verified')} | "
-                f"source_retired={res.get('source_retired')}"
+                f"source_retired={res.get('source_retired')}{bind_txt}"
             )
             if res.get("error"):
                 print(f"  Error: {res['error']}", file=sys.stderr)
 
     if not res.get("dry_run") and res.get("spawn_status") != "spawned":
         return 1
+    return 0
+
+
+def _cmd_bind(args: argparse.Namespace) -> int:
+    """Manually bind a takeover target_session to a handoff_id (and its scope/role/task_id)."""
+    ws_arg = _get_workspace(args)
+
+    try:
+        target_sid = _resolve_current_session_id(args.session, strict=True)
+    except ValueError as exc:
+        if args.json:
+            _print_json({"error": str(exc)})
+        else:
+            print(f"Bind error: {exc}", file=sys.stderr)
+        return 1
+
+    hid = (args.handoff_id or "").strip()
+    scope = (args.scope or "").strip()
+    role = (args.role or "").strip()
+    task_id = (args.task_id or "").strip()
+    source_session = (args.source_session or "").strip()
+
+    if args.snapshot:
+        snap_path = Path(args.snapshot).expanduser().resolve()
+        if not snap_path.exists():
+            msg = f"Handoff snapshot not found: {snap_path}"
+            if args.json:
+                _print_json({"error": msg})
+            else:
+                print(f"Bind error: {msg}", file=sys.stderr)
+            return 2
+        snap_meta = _parse_snapshot_for_spawn(snap_path, apply_defaults=False)
+        hid = hid or snap_meta.get("handoff_id", "")
+        scope = scope or snap_meta.get("scope", "")
+        role = role or snap_meta.get("role", "")
+        task_id = task_id or snap_meta.get("task_id", "")
+        source_session = source_session or snap_meta.get("source_session", "")
+        if ws_arg is None:
+            inferred_ws = _infer_workspace_from_snapshot(snap_path, snap_meta)
+            if inferred_ws:
+                ws_arg = inferred_ws
+
+    db_path, _ = resolve_default_paths(workspace=ws_arg, db=_get_db(args))
+
+    if not hid:
+        msg = "Provide --handoff-id <id> or --snapshot <path>."
+        if args.json:
+            _print_json({"error": msg})
+        else:
+            print(f"Bind error: {msg}", file=sys.stderr)
+        return 2
+
+    try:
+        with ColdDB(db_path) as db:
+            binding = db.bind_handoff_session(
+                handoff_id=hid,
+                target_session=target_sid,
+                source_session=source_session,
+                workspace=ws_arg or str(Path.cwd()),
+                scope=scope,
+                role=role,
+                task_id=task_id,
+            )
+    except ValueError as exc:
+        if args.json:
+            _print_json({"error": str(exc)})
+        else:
+            print(f"Bind error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        _print_json({"ok": True, "binding": binding})
+    else:
+        print(
+            f"Bound session {binding['target_session']} -> handoff={binding['handoff_id']} "
+            f"(role={binding['role']}, scope={binding['scope']}, task={binding['task_id']})"
+        )
     return 0
 
 
@@ -813,6 +1045,7 @@ def _cmd_config(args: argparse.Namespace) -> int:
             pol = resolve_effective_policy(
                 workspace=ws_arg,
                 home_dir=home_arg,
+                db_path=_get_db(args),
                 harness=args.harness or "",
                 model_name=args.model or "",
                 mode=args.mode or "",
@@ -830,7 +1063,12 @@ def _cmd_config(args: argparse.Namespace) -> int:
                     f"(hysteresis {pol.hysteresis_pct:.0f}%) | notifications={pol.notifications}"
                 )
                 print(
-                    f"Role: {pol.role} ({pol.role_source}) | Billing: {pol.billing_mode} | "
+                    f"Role: {pol.role} ({pol.role_source}) | Scope: {pol.scope or '(unbound)'} ({pol.scope_source or 'none'}) | "
+                    f"Billing: {pol.billing_mode}"
+                )
+                print(
+                    f"Compaction: first_compact_advisory={pol.first_compact_advisory} | "
+                    f"Locale: {pol.notification_locale} | "
                     f"Spawn: pin={pol.spawn_pin_mode}, retire={pol.spawn_source_retire}"
                 )
                 if args.explain:
@@ -1275,7 +1513,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         prog="handoff-mem",
-        description="Honest capacity-aware session governance, state-machine cold vault, and lossless handoffs.",
+        description="Honest capacity-aware session governance, state-machine cold vault, and structured handoffs.",
         parents=[common_parser],
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -1291,7 +1529,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.set_defaults(func=_cmd_init)
 
     # status
-    p_st = sub.add_parser("status", parents=[common_parser], help="Evaluate session health via unified v0.3.0 engine")
+    p_st = sub.add_parser("status", parents=[common_parser], help="Evaluate session health via unified v0.3.1 engine")
     p_st.add_argument("--role", default=None)
     p_st.add_argument("--harness", default=None)
     p_st.add_argument("--model", default=None)
@@ -1371,6 +1609,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_ho.add_argument("--preference", action="append")
     p_ho.add_argument("--style-anchor", action="append")
     p_ho.add_argument("--receipt", action="append")
+    p_ho.add_argument("--schema-version", choices=["handoff-v2", "handoff-v1"], default="handoff-v2")
+    p_ho.add_argument("--lang", choices=["auto", "zh", "en"], default="auto")
+    p_ho.add_argument("--user-intent", default="", help="Who uses this and what real problem is being solved")
+    p_ho.add_argument("--acceptance", action="append", help="Acceptance criterion (repeatable)")
+    p_ho.add_argument("--scan-path", default=None, help="Session log/dir to programmatically extract Artifact Trail")
+    p_ho.add_argument("--browser-url", default="", help="Optional active browser URL (no credentials)")
+    p_ho.add_argument("--browser-auth", default="", help="Optional browser profile/auth state (no cookies/tokens)")
+    p_ho.add_argument("--browser-step", default="", help="Optional current UI step & side effects (e.g. draft saved, not submitted)")
+    p_ho.add_argument("--browser-finding", default="", help="Optional key browser finding")
+    p_ho.add_argument("--correction", action="append", help="Correction trace JSON or 'quote::wrong::correction::rule'")
+    p_ho.add_argument("--no-corrections", action="store_true", help="Explicitly declare no new user correction traces")
     p_ho.add_argument("--verify-paths", action="store_true")
     p_ho.add_argument("--persist-decisions", action="store_true")
     p_ho.add_argument("--dry-run", action="store_true")
@@ -1402,6 +1651,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_sp.add_argument("--home-dir", default=None)
     p_sp.add_argument("--json", action="store_true")
     p_sp.set_defaults(func=_cmd_spawn)
+
+    # bind (persist target_session <-> handoff_id <-> scope/role for manual paste takeovers)
+    p_bind = sub.add_parser(
+        "bind",
+        parents=[common_parser],
+        help="Bind a takeover target_session to a handoff_id so role & scope inherit automatically",
+    )
+    p_bind.add_argument("--handoff-id", default="", help="Handoff ID (e.g. ho-task-1-abcdef)")
+    p_bind.add_argument("--snapshot", default="", help="Optional snapshot path to read handoff_id/scope/role from")
+    p_bind.add_argument("--session", required=True, help="Target session ID (or 'current' via env)")
+    p_bind.add_argument("--scope", default="", help="Override scope (auto-filled from ColdDB/snapshot if omitted)")
+    p_bind.add_argument("--role", default="", help="Override role (auto-filled from ColdDB/snapshot if omitted)")
+    p_bind.add_argument("--task-id", default="", help="Override task_id")
+    p_bind.add_argument("--source-session", default="", help="Override source_session")
+    p_bind.add_argument("--json", action="store_true")
+    p_bind.set_defaults(func=_cmd_bind)
 
     # config (6 streamlined subcommands: show, preset, set, unset, snooze, mute)
     p_cfg = sub.add_parser("config", parents=[common_parser], help="Manage v2 presets, scoped overrides, and per-session snooze/mute")

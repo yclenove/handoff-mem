@@ -14,6 +14,8 @@ from handoff_mem.adapters.base import (
     SessionScanResult,
     compute_idle_sec,
     count_max_repeated_recent,
+    detect_text_language,
+    extract_handoff_pointer_from_text,
     extract_json_or_dict,
     format_hook_command,
     normalize_tool_command,
@@ -139,6 +141,9 @@ def scan_codex_session(
     pending_cmds: Dict[str, str] = {}
     recent_texts: List[str] = []
     calibration_candidates: List[Dict[str, Any]] = []
+    detected_handoff_id = ""
+    detected_handoff_snapshot = ""
+    detected_language = ""
     non_empty_lines = 0
 
     with path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -234,6 +239,18 @@ def scan_codex_session(
                 if role == "user" or ptype == "user_message":
                     event_user_turns += 1
                     event_turns += 1
+                    utxt = str(payload.get("message") or payload.get("text") or "").strip()
+                    if utxt:
+                        if event_user_turns <= 3 and not detected_handoff_id:
+                            hid, snap = extract_handoff_pointer_from_text(utxt)
+                            if hid or snap:
+                                detected_handoff_id = hid
+                                detected_handoff_snapshot = snap
+                        lang_hint = detect_text_language(utxt)
+                        if lang_hint == "zh":
+                            detected_language = "zh"
+                        elif lang_hint and not detected_language:
+                            detected_language = lang_hint
                 elif role == "assistant" or ptype == "agent_message":
                     event_turns += 1
                     if row_ep is not None:
@@ -243,6 +260,26 @@ def scan_codex_session(
                 if role == "user":
                     response_user_turns += 1
                     response_turns += 1
+                    rc = payload.get("content")
+                    u_parts: List[str] = []
+                    if isinstance(rc, str):
+                        u_parts.append(rc)
+                    elif isinstance(rc, list):
+                        for blk in rc:
+                            if isinstance(blk, dict) and isinstance(blk.get("text"), str):
+                                u_parts.append(blk["text"])
+                    u_joined = "\n".join(u_parts).strip()
+                    if u_joined:
+                        if response_user_turns <= 3 and not detected_handoff_id:
+                            hid, snap = extract_handoff_pointer_from_text(u_joined)
+                            if hid or snap:
+                                detected_handoff_id = hid
+                                detected_handoff_snapshot = snap
+                        lang_hint = detect_text_language(u_joined)
+                        if lang_hint == "zh":
+                            detected_language = "zh"
+                        elif lang_hint and not detected_language:
+                            detected_language = lang_hint
                 elif role == "assistant":
                     response_turns += 1
                     if row_ep is not None:
@@ -398,6 +435,9 @@ def scan_codex_session(
         recent_texts=recent_texts[-12:],
         calibration_candidates=calibration_candidates,
         has_telemetry=bool(non_empty_lines > 0),
+        detected_handoff_id=detected_handoff_id,
+        detected_handoff_snapshot=detected_handoff_snapshot,
+        detected_language=detected_language,
     )
 
 

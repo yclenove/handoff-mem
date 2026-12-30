@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-Zero-friction one-line installer for handoff-mem (v0.3.0) — Windows PowerShell 5.1+ compatible.
+Zero-friction one-line installer for handoff-mem (v0.3.1) — Windows PowerShell 5.1+ compatible.
 
 Human interactive (remote one-liner):
   irm https://raw.githubusercontent.com/yclenove/handoff-mem/main/install.ps1 | iex

@@ -134,11 +134,12 @@ args = []
 
 ## Why handoff-mem?
 
-| Dimension | Typical single-client memory / compact plugins | `handoff-mem v0.3.0` |
+| Dimension | Typical single-client memory / compact plugins | `handoff-mem v0.3.1` |
 |---|---|---|
 | **Runtime** | Often need a background daemon, server, or vector DB | **Pure Python 3.9+ stdlib + one SQLite file (WAL + FTS5), zero daemon** |
 | **Dead-end suppression** | Abandoned ideas have dense keywords and rank #1 again | **4-state ledger (`active / superseded / retracted / expired`) + `[DEAD_END]`, active-only by default** |
-| **Limits & alerts** | Guess 1M windows, fake cache timers, nag every red turn | **Real `Harness × Model` windows (e.g. `512K` Neon), honest `UNKNOWN` cache, SQLite transition dedup** |
+| **Limits & alerts** | Guess 1M windows, fake cache timers, nag every red turn | **Real `Harness × Model` windows (`512K` Neon), gentle first-compact advisory vs second-compact RED, SQLite transition dedup** |
+| **Fresh-window IQ** | New windows forget active directories, lose tone, or mix projects | **`handoff-v2` natural briefs + programmatic Artifact Trail + `target_session` binding + Scope-First `SessionStart`** |
 | **Image traffic** | Watch visual tokens, ignore Base64 wire amplification | **`slim` packs numbered WebP contact sheets locally (`-96.9%` measured)** |
 | **Harness reach** | Usually tied to one client | **7 harnesses share one vault: Antigravity, Claude Code, Codex, Cursor, Cline, OpenCode + DSH plugin** |
 
@@ -156,25 +157,27 @@ Skip memorizing CLI flags — talk in plain language. Background hooks deduplica
 | "Lock in SQLite WAL and supersede the old JSON plan." | `memory_record` (`supersedes_id`) | Writes new decision and flips old item to `superseded` in one transaction |
 | "That HTTP daemon route failed — log it as a dead end." | `memory_record` (`dead_end`) | Stores `[DEAD_END / 禁区]` warning and feeds local drift guard |
 | "What was the exact migration error last week?" | `receipt_search` | Zero-LLM live scan over local JSONL returning `@receipt:...` with line numbers |
-| "Let's move to a fresh window — write the handoff." | `handoff_create` | Runs G1–G5 gates, writes `<=150`-line snapshot, prints 1-line seed + `spawn_command` |
+| "Let's move to a fresh window — write the handoff." | `handoff_create` | Runs G1–G5 gates + constraint reconciliation, writes natural `handoff-v2` (`<=150` lines, Artifact Trail & optional Browser State), prints unbound 1-line seed + `spawn_command` |
 
-Open a blank window, paste this single line, and press Enter:
+Open a blank window, paste this single line, and press Enter (the new window auto-binds its `target_session` role & scope on Step 0, skips re-reading host-loaded global rules, and exits handoff mode naturally once ready):
 
 ```text
-[handoff-mem] Resume task=refactor-1 role=coding: read .handoff-mem/hot/default/refactor-1/snapshots/ho-refactor-1-1-79c1c0.md (sha256:791afec56713), verify live repo/state before mutating, do not re-propose dead ends, and execute ONLY Next Step: Add unit tests for supersession lineage
+[handoff-mem] Resume task=refactor-1 role=coding handoff_id=ho-refactor-1-1-79c1c0: read structured handoff .handoff-mem/hot/default/refactor-1/snapshots/ho-refactor-1-1-79c1c0.md (sha256:791afec56713) and verify live state before mutating; host-loaded global rules (GEMINI.md/CLAUDE.md/AGENTS.md) do not need full re-reading and detailed policy docs can be consulted on demand; do not revive rejected routes. Complete this initial takeover step first: Add unit tests for supersession lineage; once ready, exit handoff mode and collaborate naturally on the user's subsequent requests.
 ```
 
-On **Antigravity**, run `handoff-mem spawn --snapshot <path> --title "Refactor v2" --pin auto --retire mark` (or `archive` / `unpin-only` / `none`): inherits pin status only from already-pinned windows, verifies the new window via loopback `GetConversation` before retiring the old one, and **never deletes the old chat**.
+On **Antigravity**, run `handoff-mem spawn --snapshot <path> --title "Refactor v2" --pin auto --retire mark` (or `archive` / `unpin-only` / `none`): automatically binds `target_session` in SQLite, inherits pin status only from already-pinned windows, verifies the new window via loopback `GetConversation` before retiring the old one, and **never deletes the old chat**. For manual paste takeovers, run `handoff-mem bind --handoff-id <id> --session <id>`.
 
-Control sensitivity and per-session isolation with 4 Config v2 commands (all presets use 5% hysteresis recovery):
+Control sensitivity, plain-spoken locale (`auto | zh | en`), and per-session isolation with Config v2 commands (all presets use 5% hysteresis recovery):
 
 ```bash
-handoff-mem config preset balanced                        # strict 60/75/90 · balanced 70/85/95 · relaxed 80/90/97 · silent
-handoff-mem config show --explain                         # Show which layer set every threshold, window, and role
+handoff-mem config preset balanced                                  # strict 60/75/90 · balanced 70/85/95 · relaxed 80/90/97 · silent
+handoff-mem config set notifications.locale auto                    # auto | zh | en plain-spoken alerts
+handoff-mem config set compaction.first_compact_advisory true       # Gentle advisory on Compact 0 @ 85%; strict RED on Compact >= 1 / ops / critic / 95%
+handoff-mem config show --explain                                   # Show which layer set every threshold, window, and role
 # Outside an Antigravity shell (Claude Code / Codex / Cursor or a plain terminal), pass --session <id> or set HANDOFF_MEM_SESSION_ID=<id>
-handoff-mem config snooze 2h                              # Pause alerts for this session (30m / 1d / 10t, or config mute on|off)
+handoff-mem config snooze 2h                                        # Pause alerts for this session (30m / 1d / 10t, or config mute on|off)
 handoff-mem config set role orchestrator --session current
-handoff-mem config set scope studio-a --session current   # Isolate multi-studio sessions sharing one repo
+handoff-mem config set scope studio-a --session current             # Isolate multi-studio sessions sharing one repo
 ```
 
 ### 2. Pack screenshots with `slim` (-96.9% wire traffic)
@@ -213,7 +216,7 @@ Zero-LLM local drift detection inspects **only actual file edits and executed sh
 ### 4. Real terminal output & full reference
 
 <div align="center">
-<img src="assets/cli_demo.svg" alt="handoff-mem v0.3.0 real CLI stdout for status (Neon 512K window at 71.3% YELLOW with honest Cache HIT/UNKNOWN), config show, and G1-G5 gated handoff with spawn command" width="100%" />
+<img src="assets/cli_demo.svg" alt="handoff-mem v0.3.1 real CLI stdout for status (Neon 512K window at 71.3% YELLOW with honest Cache HIT/UNKNOWN), config show, and G1-G5 gated handoff with spawn command" width="100%" />
 </div>
 
 ```bash
@@ -225,16 +228,17 @@ handoff-mem status --auto-scan --verify-compact
 ```
 
 <details>
-<summary><strong>Expand all 15 CLI subcommands &amp; 6 orthogonal MCP tools (protocol 2024-11-05)</strong></summary>
+<summary><strong>Expand all 16 CLI subcommands &amp; 6 orthogonal MCP tools (protocol 2024-11-05)</strong></summary>
 
 | CLI Command | Purpose |
 |---|---|
 | `setup` | Guided setup wizard (detect tools, toggle hooks, init repo, run `doctor --test-hook`); `--yes` non-interactive |
 | `init` | Create `.handoff-mem/`, Config v2 `config.json`, `hot/`, and SQLite WAL + FTS5 `memory.sqlite3` |
-| `status` | Unified v0.3.0 evaluation (window, honest cache, 7-class compaction, drift, `--auto-scan`, `--verify-compact`) |
+| `status` | Unified v0.3.1 evaluation (window, honest cache, 7-class compaction, first-compact advisory, drift, `--auto-scan`, `--verify-compact`) |
 | `config` | Config v2 controls: `show` (`--explain`/`--check`), `preset`, `set`, `unset`, `snooze`, `mute` |
-| `handoff` | Run G1–G5 gates, publish `<=150`-line snapshot + `CURRENT.md`, print Pointer Seed & `spawn_command` |
-| `spawn` | Antigravity loopback takeover (`--pin auto\|always\|never`, `--retire mark\|archive\|unpin-only\|none`) |
+| `handoff` | Run G1–G5 gates + constraint reconciliation, publish natural `handoff-v2` (`<=150` lines, `--scan-path` Artifact Trail, Browser State), print unbound Seed & `spawn_command` |
+| `spawn` | Antigravity loopback takeover (`--pin auto\|always\|never`, `--retire mark\|archive\|unpin-only\|none`) with automatic `target_session` binding |
+| `bind` | Bind a manual takeover `target_session` to a `handoff_id` / `--snapshot` so role & scope inherit automatically |
 | `record` | Insert `decision / dead_end / preference / fact / handoff` (optional `--supersedes <ID>`) |
 | `search` | L1 active-only search with half-life decay (`--include-history` for audits) |
 | `detail` | L2 full detail expansion by ID with optional `--lineage` chain |
@@ -257,14 +261,15 @@ handoff-mem status --auto-scan --verify-compact
 </details>
 
 <details>
-<summary><strong>Expand v0.3.0 governance engine, architecture diagram, Mermaid decision tree &amp; 7 role profiles</strong></summary>
+<summary><strong>Expand v0.3.1 governance engine, architecture diagram, Mermaid decision tree &amp; 7 role profiles</strong></summary>
 
-- **Honest effective windows**: tracks host window `C`, auto-compact line `A`, and user budget `B` (`W = min_known(C, A, B)`) with `manual > runtime > host_config > preset > unknown` provenance. Verified presets only (Neon `512K`, Claude Code `400K/200K`, Codex runtime self-report with `272K` fallback, Cursor `200K`); unverified models return `UNKNOWN`. `subscription` plans disable API long-context price-tier alerts.
+- **Honest effective windows & first-compact advisory**: tracks host window `C`, auto-compact line `A`, and user budget `B` (`W = min_known(C, A, B)`) with `manual > runtime > host_config > preset > unknown` provenance. Under `balanced`/`relaxed`, ordinary non-high-risk sessions at `Compact 0` approaching `85%` receive a calm one-time `FIRST_COMPACT_ADVISORY` instead of shouting `RED`; `Compact >= 1`, high-risk `ops`/`critic`, verified media RED, high drift, next-step overflow, or `>=95%` trigger `RED / HANDOFF`.
+- **Scope-First isolation & `handoff-v2` anti-dumbness**: `handoff_sessions` binds `target_session` to `(role, scope, task_id)` via `spawn`, `bind`, or Step-0 auto-detection; unbound windows in multi-scope workspaces stay silent on `SessionStart` (`{}`); `handoff-v2` carries user intent, programmatic Artifact Trail, safe 4-line Browser State (zero cookies/tokens), verbatim correction traces, and non-authorization guardrails.
 - **Honest Cache**: splits factual `last_request` (`HIT / MISS / UNKNOWN`) from `forecast`; anchors `idle_sec` strictly to the last model response and emits hard `WARM` only with server `expires_at`; separates `inclusive` (OpenAI/Codex) vs `disjoint` (Anthropic/Antigravity); `cache_read == 0` is `MISS`; cold cache alone never pushes a `GREEN` session to switch.
 - **7-class `CHECKPOINT` & media evidence**: `CHECKPOINT_ONLY` savepoints never trigger `RED`; full compactions clear stale tokens (`COMPACT_PENDING → UNKNOWN`) until next usage and reset via `--verify-compact`; `W5` splits `measured / estimated / potential`, and directory-only `potential` never forces `RED`.
 
 <div align="center">
-<img src="assets/architecture_4d.svg" alt="handoff-mem v0.3.0 policy engine, three-tier anti-drift memory, and 7-harness architecture" width="100%" />
+<img src="assets/architecture_4d.svg" alt="handoff-mem v0.3.1 policy engine, three-tier anti-drift memory, and 7-harness architecture" width="100%" />
 </div>
 
 ```mermaid
@@ -278,7 +283,9 @@ flowchart TD
     Q2 -- "No" --> Q3{"Missing Telemetry or COMPACT_PENDING?"}
     Q3 -- "Yes" --> UNK["UNKNOWN · WATCH · KEEP (Never Fabricate GREEN)"]
     Q3 -- "No" --> Q4{"Hard Red: Capacity>=red (5% hyst) / Next-Step Overflow / Verified Media Red / Drift>=65?"}
-    Q4 -- "Yes" --> RED
+    Q4 -- "Yes" --> Q4A{"First-Compact Advisory Eligible? (Compact 0, non-ops/critic, <95%, no overflow/media/drift RED)"}
+    Q4A -- "Yes (balanced/relaxed)" --> ADV["YELLOW · WATCH · KEEP (FIRST_COMPACT_ADVISORY)"]
+    Q4A -- "No (Compact>=1 / ops / critic / 95%)" --> RED
     Q4 -- "No" --> Q5{"Yellow: Capacity>=yellow / Drift 35-64 / Unverified Compacts / Freshness / Media Yellow?"}
     Q5 -- "Drift 35-64" --> RST["YELLOW · WATCH · RESTORE (5-Line Anchor Card In-Place)"]
     Q5 -- "Other Yellow" --> YEL["YELLOW · KEEP / TRIM / 8-Gate COMPACT"]

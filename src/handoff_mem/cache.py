@@ -1,4 +1,4 @@
-"""Honest Prompt Cache telemetry engine for handoff-mem v0.3.0.
+"""Honest Prompt Cache telemetry engine for handoff-mem v0.3.1.
 
 Separates:
 1. `last_request`: factual HIT / MISS / UNKNOWN from observed usage tokens;

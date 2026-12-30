@@ -1,4 +1,4 @@
-"""Pure-stdlib binary-stream stdio JSON-RPC 2.0 MCP Server exposing strictly 6 orthogonal tools (v0.3.0)."""
+"""Pure-stdlib binary-stream stdio JSON-RPC 2.0 MCP Server exposing strictly 6 orthogonal tools (v0.3.1)."""
 
 from __future__ import annotations
 
@@ -104,6 +104,7 @@ _SESSION_BOOL_FIELDS = {
     "compact_verified",
     "compaction_pending",
     "notifications_enabled",
+    "first_compact_advisory",
     "has_telemetry",
 }
 
@@ -121,8 +122,8 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     {
         "name": "session_status",
         "description": (
-            "Evaluate session health via the unified v0.3.0 engine (Effective Window x Capacity with 5% hysteresis "
-            "x Freeze Zone x Media Evidence x Honest Cache x 7-class Compaction x Zero-LLM Drift). "
+            "Evaluate session health via the unified v0.3.1 engine (Effective Window x Capacity with 5% hysteresis "
+            "x Freeze Zone x Media Evidence x Honest Cache x 7-class Compaction x First-Compact Advisory x Zero-LLM Drift). "
             "Returns zone (GREEN/YELLOW/RED/BLOCKED/UNKNOWN), action (KEEP/TRIM/RESTORE/COMPACT/HANDOFF), "
             "resolved_policy, window_source, remaining_tokens, tokens_to_red, cache_evidence, compaction, drift, "
             "notification_state, reason_codes, and a 1-line status bar. Returns UNKNOWN when called without telemetry."
@@ -145,6 +146,15 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                 "scope": {"type": "string", "description": "Optional cold-memory scope binding for this session"},
                 "billing_mode": {"type": "string", "enum": ["auto", "subscription", "api", "unknown"]},
                 "preset": {"type": "string", "enum": ["strict", "balanced", "relaxed", "silent"]},
+                "first_compact_advisory": {
+                    "type": "boolean",
+                    "description": "Override whether Compact 0 approaching red_pct emits a gentle advisory instead of RED",
+                },
+                "notification_locale": {
+                    "type": "string",
+                    "enum": ["auto", "zh", "en"],
+                    "description": "Override plain-spoken notification language: auto | zh | en",
+                },
                 "scan_path": {"type": "string", "description": "Optional local session directory or JSONL transcript path to scan"},
                 "effective_turns": {"type": "integer"},
                 "context_pct": {"type": "number"},
@@ -386,6 +396,23 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                 "preferences": {"type": "array", "items": {"type": "object"}},
                 "style_anchors": {"type": "array", "items": {"type": "string"}},
                 "receipt_refs": {"type": "array", "items": {"type": "string"}},
+                "schema_version": {"type": "string", "enum": ["handoff-v2", "handoff-v1"], "default": "handoff-v2"},
+                "lang": {"type": "string", "enum": ["auto", "zh", "en"], "default": "auto"},
+                "user_intent": {"type": "string"},
+                "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
+                "browser_state": {
+                    "type": "object",
+                    "properties": {
+                        "active_url": {"type": "string"},
+                        "profile_auth_state": {"type": "string"},
+                        "ui_step_and_side_effects": {"type": "string"},
+                        "key_finding": {"type": "string"},
+                    },
+                },
+                "correction_traces": {"type": "array", "items": {"type": "object"}},
+                "no_corrections_recorded": {"type": "boolean", "default": False},
+                "artifact_trail": {"type": "array", "items": {"type": "object"}},
+                "scan_path": {"type": "string"},
                 "persist_decisions": {"type": "boolean", "default": False},
                 "dry_run": {"type": "boolean", "default": False},
                 "spawn": {
@@ -394,7 +421,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                     "description": "When true with harness='antigravity' and dry_run=false, spawn a takeover conversation.",
                 },
                 "spawn_title": {"type": "string"},
-                "spawn_model": {"type": "string", "default": "pro"},
+                "spawn_model": {"type": "string"},
                 "pin_mode": {"type": "string", "enum": ["auto", "always", "never"]},
                 "source_retire": {"type": "string", "enum": ["mark", "archive", "unpin-only", "none"]},
             },
@@ -436,6 +463,17 @@ def _parse_strict_bool(value: Any, field_name: str) -> bool:
             f"Invalid boolean for '{field_name}': expected boolean, got {type(value).__name__}"
         )
     return value
+
+
+def _parse_optional_list(args: Dict[str, Any], field_name: str) -> List[Any]:
+    val = args.get(field_name)
+    if val is None:
+        return []
+    if not isinstance(val, list):
+        raise InvalidParamsError(
+            f"Invalid array for '{field_name}': expected array, got {type(val).__name__}"
+        )
+    return list(val)
 
 
 def _read_exact(stream: BinaryIO, byte_length: int) -> bytes:
@@ -552,6 +590,19 @@ class HandoffMemMCPServer:
                 if k == "preset":
                     call_overrides["preset"] = str(v)
                     continue
+                if k == "scope":
+                    call_overrides["scope"] = str(v)
+                    continue
+                if k == "first_compact_advisory":
+                    call_overrides["first_compact_advisory"] = _parse_strict_bool(v, k)
+                    continue
+                if k == "notification_locale":
+                    if not isinstance(v, str) or v.strip().lower() not in ("auto", "zh", "en"):
+                        raise InvalidParamsError(
+                            f"Invalid notification_locale {v!r}: expected 'auto', 'zh', or 'en'"
+                        )
+                    call_overrides["notification_locale"] = v.strip().lower()
+                    continue
                 if k == "scan_path":
                     continue
                 if k not in valid_fields:
@@ -562,6 +613,12 @@ class HandoffMemMCPServer:
                     parsed_v = _parse_strict_float(v, k)
                 elif k in _SESSION_BOOL_FIELDS:
                     parsed_v = _parse_strict_bool(v, k)
+                elif k == "dead_end_hits":
+                    if not isinstance(v, list):
+                        raise InvalidParamsError(
+                            f"Invalid array for 'dead_end_hits': expected array, got {type(v).__name__}"
+                        )
+                    parsed_v = list(v)
                 else:
                     parsed_v = v
 
@@ -666,6 +723,11 @@ class HandoffMemMCPServer:
                 if args.get("supersedes_id") is not None
                 else None
             )
+            raw_refs = args.get("receipt_refs")
+            if raw_refs is not None and not isinstance(raw_refs, list):
+                raise InvalidParamsError(
+                    f"Invalid array for 'receipt_refs': expected array, got {type(raw_refs).__name__}"
+                )
             item = self.db.record(
                 kind=kind,
                 title=str(args["title"]),
@@ -676,7 +738,7 @@ class HandoffMemMCPServer:
                 half_life_days=half_life,
                 ttl_sec=ttl_sec,
                 supersedes_id=supersedes_id,
-                receipt_refs=args.get("receipt_refs"),
+                receipt_refs=raw_refs,
                 approved_by=str(args.get("approved_by", "")),
             )
             return {"recorded": item.to_dict()}
@@ -690,11 +752,16 @@ class HandoffMemMCPServer:
                 raise InvalidParamsError("'paths' must be an array of file/directory strings")
             limit = _parse_strict_int(args.get("limit", 10), "limit")
             max_chars = _parse_strict_int(args.get("max_chars", 8000), "max_chars")
+            raw_kinds = args.get("kinds")
+            if raw_kinds is not None and not isinstance(raw_kinds, list):
+                raise InvalidParamsError(
+                    f"Invalid array for 'kinds': expected array, got {type(raw_kinds).__name__}"
+                )
             hits = search_receipts(
                 query=str(args["query"]),
                 paths=paths,
                 harness=args.get("harness"),
-                kinds=tuple(args.get("kinds") or ("conversation",)),
+                kinds=tuple(raw_kinds or ("conversation",)),
                 limit=limit,
                 max_chars=max_chars,
             )
@@ -716,6 +783,11 @@ class HandoffMemMCPServer:
             )
             if not isinstance(args["locked_decisions"], list) or not isinstance(args["file_locators"], list):
                 raise InvalidParamsError("'locked_decisions' and 'file_locators' must be arrays")
+            raw_bs = args.get("browser_state")
+            if raw_bs is not None and not isinstance(raw_bs, dict):
+                raise InvalidParamsError(
+                    f"Invalid object for 'browser_state': expected object, got {type(raw_bs).__name__}"
+                )
             scope = str(args["scope"])
             task_id = str(args["task_id"])
             if args.get("revision") is not None:
@@ -738,18 +810,27 @@ class HandoffMemMCPServer:
                 workspace=str(args.get("workspace", "")),
                 authority_ref=str(args.get("authority_ref", "SPEC.md")),
                 harness=str(args.get("harness", "antigravity")),
-                live_facts=list(args.get("live_facts") or []),
-                locked_decisions=list(args.get("locked_decisions") or []),
-                rejected_options=list(args.get("rejected_options") or []),
-                prohibitions=list(args.get("prohibitions") or []),
-                completed=list(args.get("completed") or []),
-                in_progress=list(args.get("in_progress") or []),
-                blockers=list(args.get("blockers") or []),
-                file_locators=list(args.get("file_locators") or []),
-                external_ops=list(args.get("external_ops") or []),
-                preferences=list(args.get("preferences") or []),
-                style_anchors=list(args.get("style_anchors") or []),
-                receipt_refs=list(args.get("receipt_refs") or []),
+                live_facts=_parse_optional_list(args, "live_facts"),
+                locked_decisions=_parse_optional_list(args, "locked_decisions"),
+                rejected_options=_parse_optional_list(args, "rejected_options"),
+                prohibitions=_parse_optional_list(args, "prohibitions"),
+                completed=_parse_optional_list(args, "completed"),
+                in_progress=_parse_optional_list(args, "in_progress"),
+                blockers=_parse_optional_list(args, "blockers"),
+                file_locators=_parse_optional_list(args, "file_locators"),
+                external_ops=_parse_optional_list(args, "external_ops"),
+                preferences=_parse_optional_list(args, "preferences"),
+                style_anchors=_parse_optional_list(args, "style_anchors"),
+                receipt_refs=_parse_optional_list(args, "receipt_refs"),
+                schema_version=str(args.get("schema_version") or "handoff-v2"),
+                lang=str(args.get("lang") or "auto"),
+                user_intent=str(args.get("user_intent") or ""),
+                acceptance_criteria=_parse_optional_list(args, "acceptance_criteria"),
+                browser_state=raw_bs,
+                correction_traces=_parse_optional_list(args, "correction_traces"),
+                no_corrections_recorded=_parse_strict_bool(args.get("no_corrections_recorded", False), "no_corrections_recorded"),
+                artifact_trail=_parse_optional_list(args, "artifact_trail"),
+                scan_path=str(args["scan_path"]) if args.get("scan_path") else None,
             )
             res = publish_handoff(
                 hi,
@@ -762,6 +843,7 @@ class HandoffMemMCPServer:
             pol = resolve_effective_policy(
                 workspace=hi.workspace or self.workspace,
                 home_dir=self.home_dir,
+                db_path=self.db_path,
                 harness=hi.harness,
             )
             eff_pin = str(args.get("pin_mode") or pol.spawn_pin_mode)
@@ -775,7 +857,7 @@ class HandoffMemMCPServer:
                 model=str(args.get("spawn_model") or ""),
             )
             if spawn_flag:
-                payload["spawn"] = maybe_spawn_antigravity_window(
+                sp_res = maybe_spawn_antigravity_window(
                     harness=hi.harness,
                     dry_run=dry_run,
                     task_id=hi.task_id,
@@ -787,6 +869,24 @@ class HandoffMemMCPServer:
                     pin_mode=eff_pin,
                     source_retire=eff_retire,
                 )
+                new_cid = str((sp_res or {}).get("conversation_id") or "").strip()
+                if new_cid and not dry_run:
+                    try:
+                        binding = self.db.bind_handoff_session(
+                            handoff_id=res.handoff_id,
+                            target_session=new_cid,
+                            source_session=hi.source_session,
+                            workspace=hi.workspace or str(self.workspace),
+                            scope=hi.scope,
+                            role=hi.role,
+                            task_id=hi.task_id,
+                        )
+                        sp_res["session_bound"] = True
+                        sp_res["binding"] = binding
+                    except Exception as exc:
+                        sp_res["session_bound"] = False
+                        sp_res["bind_warning"] = str(exc)
+                payload["spawn"] = sp_res
             return payload
 
         raise UnknownToolError(f"Unknown tool: {name}")

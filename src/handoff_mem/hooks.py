@@ -1,4 +1,4 @@
-"""Cross-harness event-driven session sentinel and SessionStart cold-memory wakeup hook engine (v0.3.0).
+"""Cross-harness event-driven session sentinel and SessionStart cold-memory wakeup hook engine (v0.3.1).
 
 Key guarantees:
 - Strictly fail-open: any error or malformed input yields `{}` with exit code 0.
@@ -31,7 +31,8 @@ from handoff_mem.adapters.codex_cli import (
     scan_latest_codex_session,
 )
 from handoff_mem.cold_db import ColdDB
-from handoff_mem.config import resolve_effective_policy
+from handoff_mem.config import ResolvedPolicy, resolve_effective_policy
+from handoff_mem.drift import get_active_scopes
 from handoff_mem.models import Action, Phase, PolicyDecision, Zone
 from handoff_mem.notifications import NotificationDecision
 from handoff_mem.runtime import evaluate_runtime_session
@@ -151,7 +152,11 @@ def _handle_session_start(
     session_id: str = "",
     home_dir: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
-    """Wake up active locked decisions & [DEAD_END] prohibitions with [scope] tags without creating a DB if absent."""
+    """Scope-First cold memory wakeup on SessionStart (zero cross-department contamination).
+
+    When a shared workspace ColdDB holds >1 distinct active scopes and the current session has no
+    bound scope yet, stays strictly silent `{}` rather than leaking another studio's decisions.
+    """
     db_path = workspace / ".handoff-mem" / "memory.sqlite3"
     if not db_path.exists():
         return {}
@@ -161,6 +166,7 @@ def _handle_session_start(
         pol = resolve_effective_policy(
             workspace=workspace,
             home_dir=home_dir,
+            db_path=db_path,
             harness=harness,
             session_id=session_id,
         )
@@ -168,6 +174,12 @@ def _handle_session_start(
             eff_scope = pol.scope
     except Exception:
         eff_scope = None
+
+    # P0-1 Scope-First guardrail: multi-scope shared workspace + unbound session -> stay silent!
+    if eff_scope is None:
+        active_scopes = get_active_scopes(db_path)
+        if len(active_scopes) > 1:
+            return {}
 
     try:
         with ColdDB(db_path) as db:
@@ -322,29 +334,80 @@ def _scan_session_for_hook(
     return None
 
 
+def _resolve_alert_locale(
+    *,
+    locale: str = "auto",
+    scan: Optional[SessionScanResult] = None,
+    policy: Optional[ResolvedPolicy] = None,
+) -> str:
+    """Resolve alert locale ('zh' or 'en') cleanly from explicit setting, policy, env, or session language."""
+    cand = (locale or "").strip().lower()
+    if cand in ("zh", "zh-cn", "zh_cn", "cn"):
+        return "zh"
+    if cand in ("en", "en-us", "en_us"):
+        return "en"
+    if policy is not None and policy.notification_locale in ("zh", "en"):
+        return policy.notification_locale
+    env_loc = os.environ.get("HANDOFF_MEM_LOCALE", "").strip().lower()
+    if env_loc.startswith("zh"):
+        return "zh"
+    if env_loc.startswith("en"):
+        return "en"
+    if scan is not None and scan.detected_language in ("zh", "en"):
+        return scan.detected_language
+    for env_k in ("LC_ALL", "LANG"):
+        v = os.environ.get(env_k, "").strip().lower()
+        if v.startswith("zh"):
+            return "zh"
+        if v.startswith("en"):
+            return "en"
+    return "en"
+
+
+def _fmt_k(tokens: Optional[int]) -> str:
+    if tokens is None:
+        return "未知"
+    return f"{max(0, int(tokens)) / 1000.0:.1f}K"
+
+
 def _build_alert_message(
     *,
     decision: PolicyDecision,
     notif: Optional[NotificationDecision],
-    scan: SessionScanResult,
+    scan: Optional[SessionScanResult],
     event_low: str,
     max_chars: int,
+    locale: str = "auto",
+    policy: Optional[ResolvedPolicy] = None,
 ) -> str:
-    """Build an honest, concise, state-aligned alert message (S0-3: dispatch strictly by zone/action/phase/triggers)."""
-    del scan  # Telemetry values come cleanly from unified PolicyDecision
+    """Build an honest, plain-spoken, state-aligned alert message (zh / en).
+
+    - Suppresses FREEZE_ZONE_HOLD (YELLOW + Freeze) silently so flow is never interrupted.
+    - Routes NEW_FULL_COMPACT / COMPACT_CHAIN_UNVERIFIED independently of Zone (S0-1).
+    - Routes non-capacity YELLOW / RED / HANDOFF by actual primary cause without fabricating '?%' or '~0.0K to RED' (S1-1).
+    - Strictly seals fallback leaks: benign GREEN / UNKNOWN / unmatched states return ''.
+    """
+    # S1-1: Never disturb an active Freeze Zone in YELLOW
+    if "FREEZE_ZONE_HOLD" in decision.reason_codes:
+        return ""
+
+    eff_locale = _resolve_alert_locale(locale=locale, scan=scan, policy=policy)
+    zh = eff_locale == "zh"
+
     eff_lim = decision.effective_context_limit
     lim_txt = f"{eff_lim:,}" if eff_lim is not None else "UNKNOWN"
     tok_val = (decision.window_resolution or {}).get("used_tokens")
     tok_txt = f"{tok_val:,}/{lim_txt}" if tok_val is not None else f"pending/{lim_txt}"
-    pct_txt = f"{decision.effective_context_pct:.1f}%" if decision.effective_context_pct is not None else "UNKNOWN"
-    rem_txt = (
-        f", {decision.remaining_tokens / 1000.0:.1f}K left"
-        if decision.remaining_tokens is not None
-        else ""
-    )
+    pct_val = decision.effective_context_pct
+    pct_num = f"{pct_val:.1f}" if pct_val is not None else ""
+    pct_txt = f"{pct_val:.1f}%" if pct_val is not None else "UNKNOWN"
+    rem_k = _fmt_k(decision.remaining_tokens) if decision.remaining_tokens is not None else ""
+    to_red_pos = decision.tokens_to_red is not None and decision.tokens_to_red > 0
+    to_red_k = _fmt_k(decision.tokens_to_red) if to_red_pos else ""
+    rem_txt = f", {rem_k} left" if rem_k else ""
     to_red_txt = (
-        f", ~{max(0, decision.tokens_to_red) / 1000.0:.1f}K to RED"
-        if (decision.zone == Zone.YELLOW and decision.tokens_to_red is not None)
+        f", ~{to_red_k} to RED"
+        if (decision.zone == Zone.YELLOW and to_red_pos)
         else ""
     )
     comp = decision.compaction or {}
@@ -353,6 +416,7 @@ def _build_alert_message(
     triggers = list(notif.triggers) if (notif and notif.triggers) else []
     trig_txt = ",".join(triggers) if triggers else decision.zone.value
     top_reasons = "; ".join(decision.reasons[:2]) if decision.reasons else "Session threshold transition."
+    rcodes = set(decision.reason_codes)
 
     lines = [
         f"[handoff-mem] {decision.status_line}",
@@ -361,71 +425,245 @@ def _build_alert_message(
         f"Reason: {top_reasons}",
     ]
 
-    stop_prefix = (
+    stop_prefix_en = (
         "This turn is already complete — do NOT re-answer the user's previous question. "
         if event_low == "stop"
         else ""
     )
+    stop_prefix_zh = "本轮已答完，不要重答上一问。" if event_low == "stop" else ""
 
-    # 7-branch ordered instruction dispatch (never induces handoff_create/spawn on GREEN/UNKNOWN/YELLOW/WAIT_SAFE/BLOCKED!)
-    if decision.action == Action.RESTORE and decision.restore_card:
-        lines.append(
-            f"{stop_prefix}Action (RESTORE): Re-align in-place using the 5-line Restore Anchor Card below "
-            "before considering a window switch:"
+    is_advisory_first_compact = (
+        "ADVISORY_COMPACT_NEAR" in rcodes
+        or "FIRST_COMPACT_ADVISORY" in triggers
+    )
+    is_new_or_chain_compact = (
+        "NEW_FULL_COMPACT" in triggers
+        or "COMPACT_CHAIN_UNVERIFIED" in rcodes
+    )
+
+    def _wrap_zh(notice: str, *, allow_normal_prefix: bool = True) -> str:
+        if event_low == "stop":
+            return f"{stop_prefix_zh}顺带提醒一句：{notice}"
+        if allow_normal_prefix:
+            return f"请先正常答完用户当前问题，回复末尾顺带提醒一句：{notice}"
+        return notice
+
+    def _wrap_en(notice: str, *, is_handoff: bool = False) -> str:
+        if event_low == "stop":
+            return f"{stop_prefix_en}{notice}"
+        if is_handoff:
+            return (
+                "Instruction: Answer the user's current request normally first (never interrupt mid-task). "
+                f"At the end of your reply, add a brief 1-2 sentence notice: {notice}"
+            )
+        return (
+            "Instruction: Answer the user's current request normally first, "
+            f"then append a brief 1-line note: {notice}"
         )
+
+    # Strict explicit branch dispatch — ZERO blind fallback into handoff_create/spawn!
+    if decision.action == Action.RESTORE and decision.restore_card:
+        if zh:
+            lines.append(
+                f"{stop_prefix_zh}提示：这几步有点打转，先不用换窗，对照下面 5 条目标和禁区把方向拉正再继续："
+            )
+        else:
+            lines.append(
+                f"{stop_prefix_en}Action (RESTORE): Re-align in-place using the 5-line Restore Anchor Card below "
+                "before considering a window switch:"
+            )
         lines.append(decision.restore_card)
+
     elif event_low == "precompact":
         if not decision.compact_guard.allowed:
             failed = "; ".join(decision.compact_guard.failed_reasons[:3])
             lines.append(f"Compact Guard BLOCKED: {failed}")
-        lines.append(
-            "Action: Prefer calling `handoff_create` to publish a lossless <=150-line handoff brief "
-            "instead of running lossy /compact."
-        )
+        if zh:
+            lines.append(
+                "建议：当前不满足自动压缩条件，优先用 `handoff_create` 生成结构化交接单再开新窗，避免直接压缩丢细节。"
+            )
+        else:
+            lines.append(
+                "Action: Prefer calling `handoff_create` to publish a structured <=150-line handoff brief "
+                "instead of running lossy /compact."
+            )
+
     elif decision.zone == Zone.BLOCKED:
-        lines.append(
-            f"{stop_prefix}Action (BLOCKED): Pause dependent mutations and verify live authoritative state first "
-            "before taking further action."
-        )
+        if zh:
+            lines.append(
+                f"{stop_prefix_zh}提示：检测到权威事实或线上状态冲突，先暂停相关改动，回权威源核实实时状态后再继续。"
+            )
+        else:
+            lines.append(
+                f"{stop_prefix_en}Action (BLOCKED): Pause dependent mutations and verify live authoritative state first "
+                "before taking further action."
+            )
+
     elif decision.phase == Phase.WAIT_SAFE:
-        lines.append(
-            f"{stop_prefix}Action (WAIT_SAFE): Freeze Zone is active — do NOT cut mid-atom. "
-            "Finish the current atomic step and record a safe checkpoint before handing off."
-        )
+        if zh:
+            lines.append(
+                f"{stop_prefix_zh}提示（Freeze Zone）：手头这步还没收尾，别中途切窗，先稳妥落盘再交接。"
+            )
+        else:
+            lines.append(
+                f"{stop_prefix_en}Action (WAIT_SAFE): Freeze Zone is active — do NOT cut mid-atom. "
+                "Finish the current atomic step and record a safe checkpoint before handing off."
+            )
+
+    # S0-1: Compaction verification notice MUST fire cleanly regardless of Zone (GREEN / UNKNOWN / YELLOW when unver_cp >= 2)!
     elif (
-        decision.zone in (Zone.GREEN, Zone.UNKNOWN)
-        and "NEW_FULL_COMPACT" in triggers
-        and decision.action == Action.KEEP
+        is_new_or_chain_compact
+        and decision.zone != Zone.RED
+        and decision.action != Action.HANDOFF
+        and not is_advisory_first_compact
     ):
-        lines.append(
-            f"{stop_prefix}Instruction: Answer the user's request normally, then add a brief 1-line note: "
-            "1 full compaction was detected — please verify locked decisions, dead-end red lines, and the next step "
-            "(once verified, run `handoff-mem status --verify-compact` to clear the unverified flag)."
-        )
+        if unver_cp >= 2:
+            if zh:
+                notice = (
+                    f"已连续触发 {unver_cp} 次自动压缩且尚未核对，往下干之前先对照核实前面拍板的决定、禁区和下一步"
+                    "（核对无误可运行 `handoff-mem status --verify-compact`）；如果觉得对话开始跑偏，干脆收尾开新窗。"
+                )
+                lines.append(_wrap_zh(notice))
+            else:
+                notice = (
+                    f"{unver_cp} consecutive full compactions are unverified — verify locked decisions, dead-end red lines, "
+                    "and the next step first (run `handoff-mem status --verify-compact` once verified), or wrap up into a fresh window if context feels off."
+                )
+                lines.append(_wrap_en(notice))
+        else:
+            if zh:
+                notice = (
+                    "刚才触发了一次自动压缩，往下干之前先核对一下前面拍板的决定、禁区和下一步，确认没漏再继续"
+                    "（核对无误可运行 `handoff-mem status --verify-compact`）。"
+                )
+                lines.append(_wrap_zh(notice))
+            else:
+                notice = (
+                    "1 full compaction was detected — please verify locked decisions, dead-end red lines, and the next step "
+                    "(once verified, run `handoff-mem status --verify-compact` to clear the unverified flag)."
+                )
+                lines.append(_wrap_en(notice))
+
+    # S1-1: First-compaction advisory handles BOTH Action.KEEP and Action.TRIM cleanly without '~0.0K to RED'!
+    elif is_advisory_first_compact and decision.zone == Zone.YELLOW and decision.action != Action.HANDOFF:
+        trim_extra_zh = "顺手可以先精简大图或刷新一下实时状态。" if decision.action == Action.TRIM else ""
+        trim_extra_en = " You may also trim heavy media or refresh live state along the way." if decision.action == Action.TRIM else ""
+        if zh:
+            if pct_val is not None:
+                cap_part = f"上下文已用 {pct_num}%（还剩 {rem_k}）" if rem_k else f"上下文已用 {pct_num}%"
+            else:
+                cap_part = "当前上下文"
+            notice = f"{cap_part}，快到自动压缩线了。重要任务建议趁现在交接开新窗，普通对话接着聊也行。{trim_extra_zh}"
+            lines.append(_wrap_zh(notice))
+        else:
+            cap_part = f"Context is at {pct_num}% ({rem_k} left)" if (pct_val is not None and rem_k) else (f"Context is at {pct_num}%" if pct_val is not None else "Context is")
+            notice = (
+                f"{cap_part}, approaching first auto-compaction. "
+                f"For important work, consider handing off to a fresh window now; ordinary conversation can continue.{trim_extra_en}"
+            )
+            lines.append(_wrap_en(notice))
+
+    # S1-1: Non-capacity YELLOW vs Capacity YELLOW cleanly separated!
     elif decision.zone == Zone.YELLOW and decision.action != Action.HANDOFF:
-        if event_low == "stop":
-            lines.append(
-                f"{stop_prefix}Share a single calm 1-line heads-up noting current capacity and remaining headroom "
-                "(no need to switch windows yet)."
-            )
+        if decision.action == Action.TRIM:
+            if "PAYLOAD_YELLOW" in rcodes:
+                if zh:
+                    lines.append(_wrap_zh("当前内联图片或附件流量偏高，建议用 `handoff-mem slim` 压成单张拼图后再发，暂时不用换窗。"))
+                else:
+                    lines.append(_wrap_en("Inline media wire traffic is elevated — pack screenshots with `handoff-mem slim` before attaching (no need to switch windows yet)."))
+            else:
+                if zh:
+                    lines.append(_wrap_zh("依赖的实时状态已过保鲜期或权威版本有变化，往下做之前先复核一下最新现场状态，暂时不用换窗。"))
+                else:
+                    lines.append(_wrap_en("Dynamic live state has exceeded its freshness TTL — re-verify current state before mutating (no need to switch windows yet)."))
+        elif decision.action == Action.COMPACT:
+            if zh:
+                lines.append(_wrap_zh("当前纯文本已满足全部 8 项压缩门禁，可按需做一次受控 `/compact`，或继续推进当前任务。"))
+            else:
+                lines.append(_wrap_en("All 8 Compact Guard checks pass in pure-text YELLOW — a controlled `/compact` is permitted if desired."))
+        elif "PRICE_TIER_CROSSED" in rcodes or "QUALITY_SOFT_LIMIT" in rcodes:
+            if zh:
+                lines.append(_wrap_zh("当前上下文已越过长上下文计费档位或自定义软上限，后面若是长任务可以趁间隙整理交接，现在接着干也行。"))
+            else:
+                lines.append(_wrap_en("Context crossed the configured soft limit or API long-context price tier; consider a clean breakpoint for upcoming long work."))
+        elif "CAPACITY_YELLOW" in rcodes and pct_val is not None:
+            if zh:
+                rem_seg = f"还剩 {rem_k}" if rem_k else ""
+                red_seg = f"离建议换窗还有约 {to_red_k}" if to_red_pos else ""
+                paren = "，".join(p for p in (rem_seg, red_seg) if p)
+                head = f"上下文已用 {pct_num}%（{paren}）" if paren else f"上下文已用 {pct_num}%"
+                lines.append(_wrap_zh(f"{head}，现在接着干就行，快收尾时留意整理下关键决定。"))
+            else:
+                head = f"Context is at {pct_num}%" + (f" ({rem_k} left)" if rem_k else "")
+                lines.append(_wrap_en(f"{head} — keep working smoothly and start organizing key decisions (no need to switch windows yet)."))
         else:
-            lines.append(
-                "Instruction: Answer the user's current request normally first. At the end of your reply, "
-                "add a single calm 1-line heads-up (no urgency) noting current capacity and remaining headroom."
-            )
+            if zh:
+                lines.append(_wrap_zh("当前会话处于温和提醒状态，先正常推进，留意上方原因提示即可，暂时不用换窗。"))
+            else:
+                lines.append(_wrap_en("Session is in YELLOW advisory state — note the reason above; no need to switch windows yet."))
+
+    # S1-1: RED / HANDOFF cleanly separated by actual cause, NEVER printing '?%' when pct_val is None!
+    elif decision.zone == Zone.RED or decision.action == Action.HANDOFF:
+        if decision.phase == Phase.CLOSE:
+            if zh:
+                lines.append(_wrap_zh("本次独立审检已封存，后续新任务请另开干净窗口，不要复用当前审检上下文。"))
+            else:
+                lines.append(_wrap_en("This blind review session is sealed; retire this window and open a clean session for new work.", is_handoff=True))
+        elif "REVIEW_CONTAMINATED" in rcodes:
+            if zh:
+                lines.append(_wrap_zh("当前独立盲审上下文已被污染，建议直接新开干净窗口重新盲审。"))
+            else:
+                lines.append(_wrap_en("This blind review window is contaminated — open a fresh zero-context window to re-audit.", is_handoff=True))
+        elif "STALE_VERSION_POLLUTION" in rcodes:
+            if zh:
+                lines.append(_wrap_zh("检测到不可隔离的旧版本或状态污染，建议先停止改动，用 `handoff_create` 和 `handoff-mem spawn` 切到干净新窗。"))
+            else:
+                lines.append(_wrap_en("Un-isolatable stale version pollution detected — pause edits and call `handoff_create` + `handoff-mem spawn` to move to a clean window.", is_handoff=True))
+        elif "DRIFT_HIGH_HANDOFF" in rcodes:
+            if zh:
+                lines.append(_wrap_zh("连续几步偏离约束或打转较重，建议把确认好的结论落进 `handoff_create` 并用 `handoff-mem spawn` 换干净新窗继续。"))
+            else:
+                lines.append(_wrap_en("High local drift detected — summarize verified conclusions via `handoff_create` + `handoff-mem spawn` to continue in a clean window.", is_handoff=True))
+        elif "PAYLOAD_RED" in rcodes:
+            if zh:
+                lines.append(_wrap_zh("内联媒体上传负载已触红线，建议先用 `handoff-mem slim` 拼图瘦身，再用 `handoff_create` 和 `handoff-mem spawn` 换新窗。"))
+            else:
+                lines.append(_wrap_en("Verified media wire payload reached RED — pack media via `handoff-mem slim` and run `handoff_create` + `handoff-mem spawn`.", is_handoff=True))
+        elif "COLD_CACHE_YELLOW_SWAP" in rcodes:
+            if zh:
+                cap_part = f"上下文已用 {pct_num}% 且缓存已转冷" if pct_val is not None else "上下文已进黄区且缓存已转冷"
+                lines.append(_wrap_zh(f"{cap_part}，现在适合顺手用 `handoff_create` 和 `handoff-mem spawn` 换个干净新窗。"))
+            else:
+                lines.append(_wrap_en("Context is in YELLOW and API cache forecast is cold — this is a clean breakpoint to call `handoff_create` + `handoff-mem spawn`.", is_handoff=True))
+        else:
+            if zh:
+                if pct_val is not None:
+                    cap_head = f"上下文已用 {pct_num}%（只剩 {rem_k}）" if rem_k else f"上下文已用 {pct_num}%"
+                else:
+                    cap_head = "当前上下文已触及容量上限"
+                if full_cp >= 1:
+                    notice = (
+                        f"{cap_head}，已经压过一次，再压容易丢细节，"
+                        "建议收完手头这步就用 `handoff_create` 和 `handoff-mem spawn` 交接开新窗。"
+                    )
+                else:
+                    notice = (
+                        f"{cap_head}，已触及容量或高危红线，"
+                        "建议收完手头这步就用 `handoff_create` 和 `handoff-mem spawn` 交接开新窗。"
+                    )
+                lines.append(_wrap_zh(notice))
+            else:
+                lines.append(
+                    _wrap_en(
+                        "Share a brief 1-2 sentence handoff notice showing the status bar above and ask whether to call "
+                        "`handoff_create` + `handoff-mem spawn` to open a clean takeover window.",
+                        is_handoff=True,
+                    )
+                )
     else:
-        # Only RED (non-WAIT_SAFE) or explicit Action.HANDOFF offers handoff_create + spawn!
-        if event_low == "stop":
-            lines.append(
-                f"{stop_prefix}Share a brief 1-2 sentence handoff notice with the status bar above and ask whether to run "
-                "`handoff_create` + `handoff-mem spawn` before opening a fresh window."
-            )
-        else:
-            lines.append(
-                "Instruction: Answer the user's current request normally first (never interrupt mid-task). "
-                "At the end of your reply, add a brief 1-2 sentence notice showing the status bar above and ask "
-                "whether to call `handoff_create` + `handoff-mem spawn` to open a clean takeover window."
-            )
+        # Sealed fallback: benign GREEN / UNKNOWN / unmatched events NEVER suggest handoff_create or spawn!
+        return ""
+
     return _truncate_text("\n".join(lines), max_chars)
 
 
@@ -526,7 +764,7 @@ def run_hook_event(
         if role and role.strip().lower() != "auto":
             call_overrides["role"] = role.strip()
 
-        decision, notif, _ = evaluate_runtime_session(
+        decision, notif, resolved_pol = evaluate_runtime_session(
             scan=scan,
             workspace=ws,
             home_dir=home_dir,
@@ -548,7 +786,11 @@ def run_hook_event(
             scan=scan,
             event_low=event_low,
             max_chars=budget,
+            locale=resolved_pol.notification_locale,
+            policy=resolved_pol,
         )
+        if not msg:
+            return {}
         return _format_alert_output(norm_harness, event_low, msg)
     except Exception:
         return {}
@@ -594,7 +836,7 @@ def run_hook_from_stdin(
 
 
 def run_hook_self_test() -> Dict[str, Any]:
-    """Run an isolated synthetic end-to-end v0.3.0 hook self-test for `handoff-mem doctor --test-hook`."""
+    """Run an isolated synthetic end-to-end v0.3.1 hook self-test for `handoff-mem doctor --test-hook`."""
     checks: Dict[str, bool] = {}
     details: Dict[str, Any] = {}
     with tempfile.TemporaryDirectory(prefix="handoff_mem_hook_test_") as tmp:
@@ -637,12 +879,71 @@ def run_hook_self_test() -> Dict[str, Any]:
         )
         checks["antigravity_30_checkpoints_green_silent"] = agy_green_out == {}
 
-        # 2. Antigravity Neon RED (460K / 512K = 89.8%) -> emits once, then sustained RED stays silent!
+        # 2a. Antigravity Neon first-compaction approaching (Compact 0, 460K / 512K = 89.8%) -> gentle ADVISORY once, NOT RED!
+        agy_adv_dir = root / "brain" / "sess-neon-first-compact-adv"
+        agy_adv_logs = agy_adv_dir / ".system_generated" / "logs"
+        agy_adv_logs.mkdir(parents=True)
+        adv_lines = [
+            json.dumps({"type": "USER_INPUT", "content": "Check status", "created_at": "2026-12-30T01:00:00Z"}),
+            json.dumps(
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 10_000,
+                    "cache_read_tokens": 450_000,
+                    "created_at": "2026-12-30T01:00:10Z",
+                }
+            ),
+        ]
+        with (agy_adv_logs / "transcript.jsonl").open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write("\n".join(adv_lines) + "\n")
+
+        agy_adv_1 = run_hook_event(
+            "antigravity",
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "sess-neon-first-compact-adv",
+                "rootConversationId": "sess-neon-first-compact-adv",
+                "artifactDirectoryPath": str(agy_adv_dir),
+                "workspacePaths": [str(ws)],
+            },
+            home_dir=root,
+        )
+        agy_adv_2 = run_hook_event(
+            "antigravity",
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "sess-neon-first-compact-adv",
+                "rootConversationId": "sess-neon-first-compact-adv",
+                "artifactDirectoryPath": str(agy_adv_dir),
+                "workspacePaths": [str(ws)],
+            },
+            home_dir=root,
+        )
+        adv_msg = ""
+        try:
+            adv_msg = agy_adv_1["injectSteps"][0]["systemMessage"]["systemMessage"]
+        except Exception:
+            adv_msg = ""
+        checks["antigravity_first_compact_advisory_non_red"] = bool(
+            adv_msg and "[YELLOW]" in adv_msg and "FIRST_COMPACT_ADVISORY" in adv_msg and "[RED]" not in adv_msg
+        )
+        checks["antigravity_first_compact_advisory_dedup_silent"] = agy_adv_2 == {}
+
+        # 2b. Antigravity Neon post-compaction RED (Compact 1, 460K / 512K = 89.8%) -> emits [RED] once, then sustained RED stays silent!
         agy_red_dir = root / "brain" / "sess-neon-red"
         agy_red_logs = agy_red_dir / ".system_generated" / "logs"
         agy_red_logs.mkdir(parents=True)
         red_lines = [
-            json.dumps({"type": "USER_INPUT", "created_at": "2026-12-30T01:00:00Z"}),
+            json.dumps(
+                {
+                    "type": "CHECKPOINT",
+                    "id": "cp-self-1",
+                    "content": "# Resuming from a compaction\nSummary",
+                    "created_at": "2026-12-30T00:50:00Z",
+                }
+            ),
+            json.dumps({"type": "USER_INPUT", "content": "Continue task", "created_at": "2026-12-30T01:00:00Z"}),
             json.dumps(
                 {
                     "type": "PLANNER_RESPONSE",
@@ -702,9 +1003,10 @@ def run_hook_self_test() -> Dict[str, Any]:
         )
         checks["antigravity_subagent_silent"] = agy_sub == {}
 
-        # 4. Claude Code RED session (360K / 400K = 90%) -> Stop emits systemMessage
+        # 4. Claude Code post-compaction RED session (Compact 1, 360K / 400K = 90%) -> Stop emits [RED] systemMessage
         cc_jsonl = root / "cc_red.jsonl"
         cc_lines = [
+            json.dumps({"type": "system", "subtype": "compact_boundary", "timestamp": "2026-12-30T00:50:00Z"}),
             json.dumps({"type": "user", "message": {"role": "user", "content": "Continue"}}),
             json.dumps(
                 {

@@ -1,8 +1,8 @@
-"""handoff-mem: Honest capacity-aware session governance, state-machine cold memory, and lossless handoffs."""
+"""handoff-mem: Honest capacity-aware session governance, state-machine cold memory, and structured handoffs."""
 
 from __future__ import annotations
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 from handoff_mem.cache import CacheEvidence, CacheLastRequest, evaluate_cache_evidence, resolve_token_semantics
 from handoff_mem.capabilities import (
@@ -33,7 +33,10 @@ from handoff_mem.handoff import (
     HandoffInput,
     HandoffPublishResult,
     HandoffValidationResult,
+    detect_handoff_language,
+    extract_artifact_trail,
     publish_handoff,
+    reconcile_constraints,
     render_bootstrap_prompt,
     render_handoff_markdown,
     render_pointer_seed,
@@ -148,6 +151,9 @@ __all__ = [
     "match_active_dead_ends",
     "normalize_model_id",
     "pack_contact_sheet",
+    "detect_handoff_language",
+    "extract_artifact_trail",
+    "reconcile_constraints",
     "publish_handoff",
     "read_host_config_limits",
     "render_bootstrap_prompt",

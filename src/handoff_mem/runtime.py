@@ -1,4 +1,4 @@
-"""Unified v0.3.0 runtime evaluation pipeline shared across CLI `status`, Hook sentinel, and MCP `session_status`.
+"""Unified v0.3.1 runtime evaluation pipeline shared across CLI `status`, Hook sentinel, and MCP `session_status`.
 
 Guarantees 100% identical decisions for the same (telemetry + config + time) across all 3 entrypoints:
   scan -> read_host_config_limits -> resolve_effective_policy -> normalize_metrics
@@ -8,6 +8,7 @@ Guarantees 100% identical decisions for the same (telemetry + config + time) acr
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import time
 from pathlib import Path
@@ -69,6 +70,77 @@ def build_spawn_command(
     if model:
         tokens.extend(["--model", str(model)])
     return " ".join(_quote_portable_cli_arg(tok, platform_name=platform_name) for tok in tokens)
+
+
+def _extract_frontmatter_binding(snapshot_path: Union[str, Path]) -> Optional[Dict[str, str]]:
+    p = Path(snapshot_path).expanduser()
+    if not p.exists() or not p.is_file():
+        return None
+    try:
+        head = p.read_text(encoding="utf-8", errors="replace")[:2048]
+    except OSError:
+        return None
+    out: Dict[str, str] = {}
+    for key in ("handoff_id", "scope", "role", "task_id", "source_session"):
+        m = re.search(rf"^\s*{key}\s*:\s*(\S+)", head, re.IGNORECASE | re.MULTILINE)
+        if m:
+            out[key] = m.group(1).strip()
+    return out if out.get("handoff_id") else None
+
+
+def _auto_bind_from_step0_if_detected(
+    workspace: Path,
+    session_id: str,
+    scan: Optional[SessionScanResult],
+    *,
+    db_path: Optional[Union[str, Path]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Auto-bind target_session in ColdDB when Step-0 transcript contains a `[handoff-mem]` pointer seed."""
+    if not session_id or scan is None:
+        return None
+    hid = (scan.detected_handoff_id or "").strip()
+    snap_raw = (scan.detected_handoff_snapshot or "").strip()
+    if not hid and not snap_raw:
+        return None
+    candidate_db = (
+        Path(db_path).expanduser()
+        if db_path is not None
+        else workspace / ".handoff-mem" / "memory.sqlite3"
+    )
+    if not candidate_db.exists():
+        return None
+    try:
+        with ColdDB(candidate_db) as db:
+            existing = db.get_session_binding(session_id, include_source_fallback=False)
+            if existing is not None:
+                return existing
+            fm: Dict[str, str] = {}
+            if snap_raw:
+                snap_p = Path(snap_raw)
+                if not snap_p.is_absolute():
+                    snap_p = workspace / snap_p
+                fm = _extract_frontmatter_binding(snap_p) or {}
+            eff_hid = hid or fm.get("handoff_id", "")
+            if not eff_hid:
+                return None
+            rec = db.get_handoff_record(eff_hid)
+            if rec is None and not fm.get("scope"):
+                return None
+            eff_source = fm.get("source_session") or (rec["source_session"] if rec else "")
+            # S1-2: Never auto-bind the originating source session to itself!
+            if eff_source and session_id == eff_source:
+                return None
+            return db.bind_handoff_session(
+                handoff_id=eff_hid,
+                target_session=session_id,
+                source_session=eff_source,
+                workspace=str(workspace),
+                scope=fm.get("scope") or (rec["scope"] if rec else ""),
+                role=fm.get("role") or (rec["role"] if rec else ""),
+                task_id=fm.get("task_id") or (rec["task_id"] if rec else ""),
+            )
+    except Exception:
+        return None
 
 
 def _lookup_drift_context(
@@ -159,12 +231,16 @@ def evaluate_runtime_session(
         else (scan.session_id if scan is not None else str(m_ov.get("session_id") or ""))
     )
 
+    # P0-1: If Step-0 transcript carries a `[handoff-mem]` takeover pointer, auto-bind target_session before policy lookup!
+    _auto_bind_from_step0_if_detected(ws, eff_session_id, scan, db_path=db_path)
+
     host_limits = read_host_config_limits(eff_harness, home_dir=home_dir)
     host_compact_limit = host_limits.get("host_config_compact_limit")
 
     policy = resolve_effective_policy(
         workspace=ws,
         home_dir=home_dir,
+        db_path=db_path,
         harness=eff_harness,
         model_name=eff_model,
         mode=eff_mode,
@@ -254,6 +330,8 @@ def evaluate_runtime_session(
             previous_zone=previous_zone,
             compact_verified=compact_verified,
             notifications_enabled=policy.notifications,
+            notification_locale=policy.notification_locale,
+            first_compact_advisory=m_ov.get("first_compact_advisory", policy.first_compact_advisory),
             next_step_delta_tokens=m_ov.get("next_step_delta_tokens"),
             measured_base_overhead_tokens=m_ov.get("measured_base_overhead_tokens"),
             dead_end_hits=dead_end_hits,
@@ -341,6 +419,8 @@ def evaluate_runtime_session(
         kwargs.setdefault("critical_pct", policy.critical_pct)
         kwargs.setdefault("hysteresis_pct", policy.hysteresis_pct)
         kwargs.setdefault("notifications_enabled", policy.notifications)
+        kwargs.setdefault("notification_locale", policy.notification_locale)
+        kwargs.setdefault("first_compact_advisory", policy.first_compact_advisory)
         kwargs.setdefault("host_config_compact_limit", host_compact_limit)
         if policy.context_window_tokens is not None:
             kwargs.setdefault("context_window_tokens", policy.context_window_tokens)

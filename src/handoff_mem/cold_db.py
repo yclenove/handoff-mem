@@ -210,6 +210,25 @@ CREATE TABLE IF NOT EXISTS handoff_heads (
     updated_at          INTEGER NOT NULL,
     PRIMARY KEY (scope, task_id)
 );
+
+CREATE TABLE IF NOT EXISTS handoff_sessions (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    handoff_id      TEXT NOT NULL,
+    source_session  TEXT NOT NULL DEFAULT '',
+    target_session  TEXT NOT NULL,
+    workspace       TEXT NOT NULL DEFAULT '',
+    scope           TEXT NOT NULL DEFAULT 'default',
+    role            TEXT NOT NULL DEFAULT 'unresolved',
+    task_id         TEXT NOT NULL DEFAULT '',
+    created_at      INTEGER NOT NULL,
+    UNIQUE(target_session)
+);
+
+CREATE INDEX IF NOT EXISTS ix_handoff_sessions_target
+ON handoff_sessions(target_session);
+
+CREATE INDEX IF NOT EXISTS ix_handoff_sessions_handoff
+ON handoff_sessions(handoff_id);
 """
 
 
@@ -746,6 +765,223 @@ class ColdDB:
             "updated_at": int(row["updated_at"]),
         }
 
+    def get_handoff_record(self, handoff_id: str) -> Optional[Dict[str, Any]]:
+        """Look up a published handoff record by handoff_id."""
+        hid = (handoff_id or "").strip()
+        if not hid:
+            return None
+        row = self._conn.execute(
+            "SELECT * FROM handoff_records WHERE handoff_id = ?",
+            (hid,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "handoff_id": str(row["handoff_id"]),
+            "scope": str(row["scope"]),
+            "task_id": str(row["task_id"]),
+            "role": str(row["role"]),
+            "revision": int(row["revision"]),
+            "source_session": str(row["source_session"]),
+            "snapshot_path": str(row["snapshot_path"]),
+            "snapshot_sha256": str(row["snapshot_sha256"]),
+            "line_count": int(row["line_count"]),
+            "byte_count": int(row["byte_count"]),
+            "ledger_item_id": int(row["ledger_item_id"]) if row["ledger_item_id"] is not None else None,
+            "created_at": int(row["created_at"]),
+        }
+
+    def bind_handoff_session(
+        self,
+        *,
+        handoff_id: str,
+        target_session: str,
+        source_session: str = "",
+        workspace: str = "",
+        scope: str = "",
+        role: str = "",
+        task_id: str = "",
+        now: Optional[int] = None,
+        allow_self_bind: bool = False,
+    ) -> Dict[str, Any]:
+        """Persist target_session <-> handoff_id <-> (scope, role, task_id) binding atomically.
+
+        When scope/role/task_id/source_session are omitted, backfills from `handoff_records` by `handoff_id`.
+        Refuses self-binding (target_session == source_session) and invalid role names by default.
+        """
+        hid = (handoff_id or "").strip()
+        tsid = (target_session or "").strip()
+        if not hid:
+            raise ValueError("handoff_id must be non-empty when binding a takeover session.")
+        if not tsid:
+            raise ValueError("target_session must be non-empty when binding a takeover session.")
+
+        rec = self.get_handoff_record(hid)
+        eff_source = (source_session or "").strip() or (rec["source_session"] if rec else "")
+        eff_scope = (scope or "").strip() or (rec["scope"] if rec else "")
+        eff_role = (role or "").strip().lower() or (rec["role"].lower() if rec else "")
+        eff_task = (task_id or "").strip() or (rec["task_id"] if rec else "")
+        eff_ws = (workspace or "").strip()
+
+        if eff_source and tsid == eff_source and not allow_self_bind:
+            raise ValueError(
+                f"Refusing self-bind: target_session {tsid!r} equals source_session {eff_source!r}."
+            )
+
+        if not eff_scope:
+            if rec is None:
+                raise ValueError(
+                    f"Handoff record {hid!r} not found in ColdDB; pass --scope and --role (or --snapshot) explicitly."
+                )
+            eff_scope = "default"
+        if not eff_role:
+            eff_role = "unresolved"
+        elif eff_role != "unresolved":
+            from handoff_mem.policy import resolve_role_name
+
+            eff_role = resolve_role_name(eff_role)
+
+        ts = int(now if now is not None else time.time())
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.execute(
+                """
+                INSERT INTO handoff_sessions (
+                    handoff_id, source_session, target_session, workspace,
+                    scope, role, task_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(target_session) DO UPDATE SET
+                    handoff_id = excluded.handoff_id,
+                    source_session = excluded.source_session,
+                    workspace = CASE WHEN excluded.workspace <> '' THEN excluded.workspace ELSE handoff_sessions.workspace END,
+                    scope = excluded.scope,
+                    role = excluded.role,
+                    task_id = excluded.task_id,
+                    created_at = excluded.created_at
+                """,
+                (hid, eff_source, tsid, eff_ws, eff_scope, eff_role, eff_task, ts),
+            )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+        return {
+            "handoff_id": hid,
+            "source_session": eff_source,
+            "target_session": tsid,
+            "workspace": eff_ws,
+            "scope": eff_scope,
+            "role": eff_role,
+            "task_id": eff_task,
+            "created_at": ts,
+            "match_kind": "target_session",
+        }
+
+    def get_session_binding(
+        self,
+        session_id: str,
+        *,
+        include_source_fallback: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        """Look up session identity binding, strictly preferring `handoff_sessions.target_session`."""
+        sid = (session_id or "").strip()
+        if not sid:
+            return None
+        row = self._conn.execute(
+            """
+            SELECT handoff_id, source_session, target_session, workspace, scope, role, task_id, created_at
+            FROM handoff_sessions
+            WHERE target_session = ?
+            ORDER BY created_at DESC
+            LIMIT 1
+            """,
+            (sid,),
+        ).fetchone()
+        if row is not None:
+            return {
+                "handoff_id": str(row["handoff_id"]),
+                "source_session": str(row["source_session"]),
+                "target_session": str(row["target_session"]),
+                "workspace": str(row["workspace"]),
+                "scope": str(row["scope"]),
+                "role": str(row["role"]),
+                "task_id": str(row["task_id"]),
+                "created_at": int(row["created_at"]),
+                "match_kind": "target_session",
+            }
+        if include_source_fallback:
+            srow = self._conn.execute(
+                """
+                SELECT handoff_id, source_session, scope, role, task_id, created_at
+                FROM handoff_records
+                WHERE source_session = ?
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (sid,),
+            ).fetchone()
+            if srow is not None:
+                return {
+                    "handoff_id": str(srow["handoff_id"]),
+                    "source_session": str(srow["source_session"]),
+                    "target_session": "",
+                    "workspace": "",
+                    "scope": str(srow["scope"]),
+                    "role": str(srow["role"]),
+                    "task_id": str(srow["task_id"]),
+                    "created_at": int(srow["created_at"]),
+                    "match_kind": "source_session",
+                }
+        return None
+
+    def list_active_scopes(self, *, now: Optional[int] = None) -> List[str]:
+        """Return all distinct scopes with active, non-expired, non-superseded items (no row limit)."""
+        ts = int(now if now is not None else time.time())
+        rows = self._conn.execute(
+            """
+            SELECT DISTINCT l.scope FROM ledger_items l
+            WHERE l.status = 'active'
+              AND (l.expires_at IS NULL OR l.expires_at > ?)
+              AND NOT EXISTS (
+                  SELECT 1 FROM ledger_items newer WHERE newer.supersedes_id = l.id
+              )
+            ORDER BY l.scope ASC
+            """,
+            (ts,),
+        ).fetchall()
+        return [str(r["scope"] or "default") for r in rows]
+
+    def list_active_constraints(
+        self,
+        scope: str,
+        *,
+        min_decision_importance: int = 4,
+        limit: int = 50,
+        now: Optional[int] = None,
+    ) -> List[LedgerItem]:
+        """Return active, non-expired dead_ends and high-importance decisions in `scope` for constraint reconciliation."""
+        ts = int(now if now is not None else time.time())
+        sc = (scope or "").strip()
+        if not sc:
+            return []
+        rows = self._conn.execute(
+            """
+            SELECT * FROM ledger_items
+            WHERE scope = ?
+              AND status = 'active'
+              AND (expires_at IS NULL OR expires_at > ?)
+              AND (
+                  kind = 'dead_end'
+                  OR (kind = 'decision' AND importance >= ?)
+              )
+            ORDER BY CASE kind WHEN 'dead_end' THEN 0 ELSE 1 END, importance DESC, created_at DESC
+            LIMIT ?
+            """,
+            (sc, ts, int(min_decision_importance), int(limit)),
+        ).fetchall()
+        return [self._row_to_item(r) for r in rows]
+
     def next_handoff_revision(self, scope: str, task_id: str) -> int:
         """Return MAX(revision) + 1 across handoff_heads and handoff_records for (scope, task_id)."""
         s, t = scope.strip(), task_id.strip()
@@ -1110,6 +1346,9 @@ class ColdDB:
         head_count = int(
             self._conn.execute("SELECT COUNT(*) FROM handoff_heads").fetchone()[0]
         )
+        session_binding_count = int(
+            self._conn.execute("SELECT COUNT(*) FROM handoff_sessions").fetchone()[0]
+        )
 
         return IntegrityReport(
             ok=all(checks.values()),
@@ -1121,5 +1360,6 @@ class ColdDB:
                 "superseded_items": sup_count,
                 "handoff_records": handoff_count,
                 "handoff_heads": head_count,
+                "handoff_sessions": session_binding_count,
             },
         )

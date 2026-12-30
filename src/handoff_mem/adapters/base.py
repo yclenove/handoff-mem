@@ -9,7 +9,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from handoff_mem.capabilities import lookup_preset_window
 from handoff_mem.media_diet import BASE64_OVERHEAD, MIB
@@ -78,7 +78,7 @@ class SessionScanResult:
     total_user_turns: int = 0
     model_name: str = ""
     telemetry_confidence: str = "estimated"
-    # --- v0.3.0 rich telemetry fields (all defaulted for 100% backwards compatibility) ---
+    # --- v0.3.x rich telemetry fields (all defaulted for 100% backwards compatibility) ---
     provider: str = ""
     mode: str = ""
     token_semantics: str = ""
@@ -104,6 +104,10 @@ class SessionScanResult:
     response_bloat_ratio: Optional[float] = None
     calibration_candidates: List[Dict[str, Any]] = field(default_factory=list)
     has_telemetry: bool = True
+    # --- v0.3.1 Step-0 auto-binding & language detection fields ---
+    detected_handoff_id: str = ""
+    detected_handoff_snapshot: str = ""
+    detected_language: str = ""
 
     def to_metrics(
         self,
@@ -132,6 +136,8 @@ class SessionScanResult:
         previous_zone: Optional[str] = None,
         compact_verified: bool = False,
         notifications_enabled: bool = True,
+        notification_locale: str = "auto",
+        first_compact_advisory: Optional[bool] = None,
         next_step_delta_tokens: Optional[int] = None,
         measured_base_overhead_tokens: Optional[int] = None,
         dead_end_hits: Optional[List[Dict[str, Any]]] = None,
@@ -232,6 +238,8 @@ class SessionScanResult:
             hysteresis_pct=hysteresis_pct,
             previous_zone=previous_zone,
             notifications_enabled=notifications_enabled,
+            notification_locale=notification_locale,
+            first_compact_advisory=first_compact_advisory,
             api_price_tier_tokens=api_price_tier_tokens,
             dead_end_hits=list(dead_end_hits or []),
             repeated_edit_or_cmd_count=self.repeated_edit_or_cmd_count,
@@ -457,3 +465,64 @@ def format_hook_command(
     if plat == "nt" and (first.startswith('"') or cmd.count('"') > 2):
         return f"call {cmd}"
     return cmd
+
+
+_STEP0_PROTOCOL_PREFIX_RE = re.compile(
+    r"(?:^|\n)\s*(?:\[handoff-mem\]\s+(?:Resume|Takeover)\b|#\s*(?:Structured Session Takeover|Session Takeover|结构化交接接班)\s*·)",
+    re.IGNORECASE,
+)
+_STEP0_HANDOFF_ID_RE = re.compile(r"\bhandoff_id\s*=\s*(ho-[A-Za-z0-9._-]+)\b")
+_STEP0_QUOTED_SNAP_RE = re.compile(
+    r"[`\"']([^`\"'\r\n]+?[\\/]snapshots[\\/](ho-[A-Za-z0-9._-]+)\.md)[`\"']"
+)
+_STEP0_SEED_SNAP_RE = re.compile(
+    r"(?:read(?:\s+structured\s+handoff)?|请先读取结构化交接单|Hot Handoff:|交接单：)\s*[`\"']?([^\r\n`\"']+?[\\/]snapshots[\\/](ho-[A-Za-z0-9._-]+)\.md)[`\"']?(?:\s*[\(（]sha256:|\s|$)",
+    re.IGNORECASE,
+)
+_STEP0_SNAPSHOT_PATH_RE = re.compile(
+    r"((?:[A-Za-z]:[\\/]|/)?[^\s\"'`()（）,，;；]+?[\\/]snapshots[\\/](ho-[A-Za-z0-9._-]+)\.md)"
+)
+_STEP0_BOOTSTRAP_HID_RE = re.compile(r"#\s*(?:Structured Session Takeover|Session Takeover|结构化交接接班)\s*·\s*(ho-[A-Za-z0-9._-]+)")
+_BASE_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+
+
+def extract_handoff_pointer_from_text(text: str) -> Tuple[str, str]:
+    """Detect an explicit `[handoff-mem]` takeover seed / bootstrap prompt in Step-0 user input.
+
+    S1-2: Strictly requires an explicit takeover protocol marker (`[handoff-mem] Resume`,
+    `[handoff-mem] Takeover`, or `# (Structured )?Session Takeover ·` / `# 结构化交接接班 ·`)
+    so ordinary conversation mentioning `snapshots/` paths or `handoff_id=` NEVER triggers
+    accidental auto-binding. Supports Windows/macOS paths containing spaces.
+    """
+    if not text or not isinstance(text, str):
+        return "", ""
+    if not _STEP0_PROTOCOL_PREFIX_RE.search(text):
+        return "", ""
+    hid = ""
+    snap = ""
+    for pat in (_STEP0_QUOTED_SNAP_RE, _STEP0_SEED_SNAP_RE, _STEP0_SNAPSHOT_PATH_RE):
+        m_snap = pat.search(text)
+        if m_snap:
+            snap = m_snap.group(1).strip().strip("`\"'")
+            hid = m_snap.group(2).strip()
+            break
+    m_id = _STEP0_HANDOFF_ID_RE.search(text)
+    if m_id:
+        hid = m_id.group(1).strip()
+    if not hid:
+        m_boot = _STEP0_BOOTSTRAP_HID_RE.search(text)
+        if m_boot:
+            hid = m_boot.group(1).strip()
+    return hid, snap
+
+
+def detect_text_language(text: str) -> str:
+    """Return 'zh' if text contains CJK characters, 'en' if ASCII letters exist, else ''."""
+    if not text or not isinstance(text, str):
+        return ""
+    if _BASE_CJK_RE.search(text):
+        return "zh"
+    if re.search(r"[A-Za-z]", text):
+        return "en"
+    return ""
+
