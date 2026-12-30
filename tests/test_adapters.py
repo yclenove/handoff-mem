@@ -40,8 +40,25 @@ def test_antigravity_scan_idle_thermal_and_pinned_takeover(tmp_path: Path, monke
     logs_dir = conv_dir / ".system_generated" / "logs"
     logs_dir.mkdir(parents=True)
     transcript = logs_dir / "transcript.jsonl"
+    now = time.time()
+    # Provide PLANNER_RESPONSE with created_at 450s ago + explicit model -> honest idle_sec anchored to model response
+    from datetime import datetime, timezone
+
+    old_ts = now - 450
+    old_iso = datetime.fromtimestamp(old_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     transcript.write_text(
-        "\n".join(json.dumps({"step_type": "USER_INPUT", "content": f"turn {i}"}) for i in range(6)) + "\n",
+        "\n".join(json.dumps({"step_type": "USER_INPUT", "content": f"turn {i}"}) for i in range(6))
+        + "\n"
+        + json.dumps(
+            {
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 5_000,
+                "cache_read_tokens": 40_000,
+                "created_at": old_iso,
+            }
+        )
+        + "\n",
         encoding="utf-8",
     )
     frame = conv_dir / "frame_01.png"
@@ -49,9 +66,6 @@ def test_antigravity_scan_idle_thermal_and_pinned_takeover(tmp_path: Path, monke
     clip = conv_dir / "clip.mp4"
     clip.write_bytes(b"v" * (1024 * 1024))
 
-    now = time.time()
-    # Set mtimes 450 seconds in the past -> cold Prompt Cache
-    old_ts = now - 450
     for p in (transcript, frame, clip, conv_dir):
         os.utime(p, (old_ts, old_ts))
 
@@ -60,33 +74,43 @@ def test_antigravity_scan_idle_thermal_and_pinned_takeover(tmp_path: Path, monke
     assert scan.image_count == 1
     assert scan.video_count == 1
     assert scan.estimated_turns == 6
-    assert scan.idle_sec >= 440.0
+    assert scan.idle_sec is not None and scan.idle_sec >= 440.0
+    assert scan.context_limit == 512_000
 
-    # Feed into policy engine
+    # Feed into policy engine (Antigravity uses implicit caching -> honest forecast UNKNOWN)
     metrics = scan.to_metrics(role="visual")
     dec = evaluate_session(metrics)
-    assert dec.cache_state == "cold"
+    assert dec.cache_evidence["forecast"] == "UNKNOWN"
+    assert dec.cache_evidence["last_request"]["status"] == "HIT"
 
-    # Dry-run ConversationService
+    # Dry-run product.v1.ConversationService
     dry = create_pinned_handoff_conversation(
         title="Takeover rev 2",
         seed_prompt="[handoff-mem] Resume task=t1",
         dry_run=True,
     )
     assert dry["dry_run"] is True
-    assert "CreateConversation" in dry["create_endpoint"]
+    assert dry["create_endpoint"] == "product.v1.ConversationService/CreateConversation"
+    assert dry["update_endpoint"] == "product.v1.ConversationService/UpdateConversation"
+    assert dry["get_endpoint"] == "product.v1.ConversationService/GetConversation"
+    assert dry["create_payload"]["prompt"] == [{"text": "[handoff-mem] Resume task=t1"}]
 
     # Mocked RPC call reading env vars without ever leaking CSRF token
     calls = []
 
     def fake_rpc(addr, endpoint, payload, token):
         calls.append((addr, endpoint, payload, token))
-        if "CreateConversation" in endpoint:
-            return {"conversationId": "new-conv-999"}
-        return {"id": "new-conv-999", "annotations": {"pinned": True}}
+        if endpoint.endswith("/CreateConversation"):
+            return {"conversation": {"id": "new-conv-999", "annotations": {"pinned": False}}}
+        if endpoint.endswith("/UpdateConversation"):
+            return {"id": payload["conversationId"], "annotations": payload["annotations"]}
+        if endpoint.endswith("/GetConversation"):
+            return {"id": payload["conversationId"], "annotations": {"pinned": True}}
+        return {}
 
     monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "http://127.0.0.1:41999")
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "ephemeral-secret-token-never-echo")
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID", raising=False)
     res = create_pinned_handoff_conversation(
         title="Takeover rev 2",
         seed_prompt="[handoff-mem] Resume task=t1",
@@ -95,33 +119,36 @@ def test_antigravity_scan_idle_thermal_and_pinned_takeover(tmp_path: Path, monke
     )
     assert res["conversation_id"] == "new-conv-999"
     assert res["pinned"] is True
+    assert res["new_window_verified"] is True
     assert res["update_ack"] is True
     assert "ephemeral-secret-token-never-echo" not in json.dumps(res)
-    assert len(calls) == 2
-    assert calls[1][2]["pinned"] is True
+    assert len(calls) == 3  # CreateConversation -> UpdateConversation -> GetConversation verify
+    assert calls[1][2]["annotations"]["pinned"] is True
 
-    # S1-3 regression: empty UpdateConversation response or pinned=False MUST yield update_ack=False
+    # Read-back verification failure when GetConversation shows pinned=False -> fails cleanly!
     res_empty = create_pinned_handoff_conversation(
         title="Takeover empty ack",
         seed_prompt="[handoff-mem] Resume task=t1",
         pinned=True,
-        rpc_caller=lambda a, e, p, t: {"conversationId": "c-2"} if "Create" in e else {},
+        rpc_caller=lambda a, e, p, t: {"conversation": {"id": "c-2"}} if "Create" in e else {},
     )
     assert res_empty["update_ack"] is False
     assert res_empty["pinned"] is False
+    assert res_empty["new_window_verified"] is False
 
     res_unpinned = create_pinned_handoff_conversation(
         title="Takeover unpinned",
         seed_prompt="[handoff-mem] Resume task=t1",
         pinned=False,
-        rpc_caller=lambda a, e, p, t: {"conversationId": "c-3"},
+        rpc_caller=lambda a, e, p, t: {"conversation": {"id": "c-3"}},
     )
     assert res_unpinned["update_ack"] is False
     assert res_unpinned["pinned"] is False
+    assert res_unpinned["new_window_verified"] is True
 
     mcp_cfg = generate_antigravity_mcp_config()
     assert mcp_cfg["mcpServers"]["handoff-mem"]["command"] == "handoff-mem-mcp"
-    assert ANTIGRAVITY_DEFAULT_CONTEXT_LIMIT == 1_000_000
+    assert ANTIGRAVITY_DEFAULT_CONTEXT_LIMIT == 512_000
     assert default_antigravity_config_dir(tmp_path) == tmp_path / ".gemini" / "config"
     agy_hooks = generate_antigravity_hooks_config(cli_command=r"C:\Program Files\Python\handoff-mem.exe")
     assert set(agy_hooks["handoff-mem"].keys()) == {"SessionStart", "PreInvocation"}
@@ -176,7 +203,8 @@ def test_claude_code_codex_cursor_cline_opencode_adapters(tmp_path: Path) -> Non
     cdx_scan = scan_codex_session(codex_jsonl)
     assert cdx_scan.context_limit == CODEX_AUTO_COMPACT_TOKEN_LIMIT == 272_000
     toml_txt = generate_codex_config_toml(db_path=r"C:\Users\dev\proj\.handoff-mem\memory.sqlite3")
-    assert "model_auto_compact_token_limit = 272000" in toml_txt
+    # v0.3.0: generate_codex_config_toml no longer self-plants model_auto_compact_token_limit by default
+    assert "model_auto_compact_token_limit" not in toml_txt
     assert "[mcp_servers.handoff_mem]" in toml_txt
     assert r"C:\\Users\\dev\\proj\\.handoff-mem\\memory.sqlite3" in toml_txt
     cdx_hooks = generate_codex_hooks_config()
@@ -276,7 +304,7 @@ def test_antigravity_rpc_bypasses_proxy_and_blocks_redirects(monkeypatch) -> Non
                 self.send_header("Location", "http://example.com/steal")
                 self.end_headers()
                 return
-            received_headers["csrf"] = self.headers.get("X-Codeium-Csrf-Token")
+            received_headers["csrf"] = self.headers.get("x-antigravity-csrf-token")
             body = json.dumps({"ok": True}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")

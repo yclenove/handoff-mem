@@ -1,4 +1,4 @@
-"""Pure-stdlib binary-stream stdio JSON-RPC 2.0 MCP Server exposing strictly 6 orthogonal tools."""
+"""Pure-stdlib binary-stream stdio JSON-RPC 2.0 MCP Server exposing strictly 6 orthogonal tools (v0.3.0)."""
 
 from __future__ import annotations
 
@@ -8,15 +8,21 @@ import math
 import os
 import sys
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, List, Optional, Tuple, Union
+from typing import Any, BinaryIO, Dict, List, Optional, Sequence, Tuple, Union
 
 from handoff_mem import __version__
-from handoff_mem.adapters.antigravity import create_pinned_handoff_conversation
+from handoff_mem.adapters.antigravity import (
+    create_pinned_handoff_conversation,
+    scan_antigravity_session,
+)
+from handoff_mem.adapters.claude_code import scan_claude_session
+from handoff_mem.adapters.codex_cli import scan_codex_session
 from handoff_mem.cold_db import VALID_KINDS, ColdDB
+from handoff_mem.config import resolve_effective_policy
 from handoff_mem.handoff import HandoffGateError, HandoffInput, publish_handoff
 from handoff_mem.models import SessionMetrics
-from handoff_mem.policy import evaluate_session
 from handoff_mem.receipts import search_receipts
+from handoff_mem.runtime import build_spawn_command, evaluate_runtime_session
 
 SUPPORTED_PROTOCOL_VERSIONS: Tuple[str, ...] = ("2024-11-05",)
 PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[-1]
@@ -28,11 +34,32 @@ _SESSION_INT_FIELDS = {
     "effective_turns",
     "context_tokens",
     "context_limit",
+    "context_window_tokens",
+    "auto_compact_tokens",
+    "user_budget_tokens",
+    "runtime_context_window",
+    "host_config_compact_limit",
+    "manual_context_limit",
+    "next_step_delta_tokens",
+    "measured_base_overhead_tokens",
+    "quality_soft_limit_tokens",
+    "quality_hard_limit_tokens",
+    "api_price_tier_tokens",
     "media_count",
     "drift_count",
     "compact_count",
+    "checkpoint_count",
+    "full_compact_count",
+    "micro_compact_count",
+    "unverified_compacts",
+    "context_epoch",
     "cache_ttl_sec",
     "state_age_sec",
+    "last_input_tokens",
+    "last_cache_read_tokens",
+    "last_cache_write_tokens",
+    "repeated_edit_or_cmd_count",
+    "recent_correction_count",
 }
 _SESSION_FLOAT_FIELDS = {
     "context_pct",
@@ -42,6 +69,14 @@ _SESSION_FLOAT_FIELDS = {
     "w5_mib",
     "idle_sec",
     "prompt_cache_hit_ratio",
+    "cache_expires_at",
+    "last_model_response_epoch",
+    "telemetry_as_of",
+    "yellow_pct",
+    "red_pct",
+    "critical_pct",
+    "hysteresis_pct",
+    "response_bloat_ratio",
 }
 _SESSION_BOOL_FIELDS = {
     "freeze",
@@ -66,6 +101,10 @@ _SESSION_BOOL_FIELDS = {
     "review_contaminated",
     "review_sealed",
     "required_signals_unknown",
+    "compact_verified",
+    "compaction_pending",
+    "notifications_enabled",
+    "has_telemetry",
 }
 
 
@@ -82,52 +121,90 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     {
         "name": "session_status",
         "description": (
-            "Evaluate 4D session health (Accuracy x Freeze Zone x Media Wire W5 x Prompt Cache TTL), "
-            "6 role profiles, Harness capability discounts, and 8-item /compact guard. "
-            "Returns zone, action (KEEP/TRIM/COMPACT/HANDOFF), reasons, and a 1-line status bar."
+            "Evaluate session health via the unified v0.3.0 engine (Effective Window x Capacity with 5% hysteresis "
+            "x Freeze Zone x Media Evidence x Honest Cache x 7-class Compaction x Zero-LLM Drift). "
+            "Returns zone (GREEN/YELLOW/RED/BLOCKED/UNKNOWN), action (KEEP/TRIM/RESTORE/COMPACT/HANDOFF), "
+            "resolved_policy, window_source, remaining_tokens, tokens_to_red, cache_evidence, compaction, drift, "
+            "notification_state, reason_codes, and a 1-line status bar. Returns UNKNOWN when called without telemetry."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "role": {
                     "type": "string",
-                    "description": "Role profile: orchestrator | coding | visual | writing | ops | critic",
-                    "default": "coding",
+                    "description": "Role profile override: auto | orchestrator | coding | visual | writing | ops | critic | unresolved",
                 },
                 "harness": {
                     "type": "string",
                     "description": "Harness preset: antigravity | claude-code | codex | cursor | cline | opencode",
-                    "default": "antigravity",
                 },
-                "effective_turns": {"type": "integer", "default": 0},
-                "context_pct": {"type": "number", "default": 0.0},
+                "model_name": {"type": "string", "description": "Model identifier (e.g. gemini-4-neon-xhigh, claude-sonnet-4-5)"},
+                "mode": {"type": "string", "description": "Optional host mode (e.g. standard, max, 1m, 200k, direct_api)"},
+                "provider": {"type": "string", "description": "Provider hint: anthropic | openai | google | antigravity | proxy"},
+                "session_id": {"type": "string", "description": "Stable session ID for session-level policy and notification state"},
+                "scope": {"type": "string", "description": "Optional cold-memory scope binding for this session"},
+                "billing_mode": {"type": "string", "enum": ["auto", "subscription", "api", "unknown"]},
+                "preset": {"type": "string", "enum": ["strict", "balanced", "relaxed", "silent"]},
+                "scan_path": {"type": "string", "description": "Optional local session directory or JSONL transcript path to scan"},
+                "effective_turns": {"type": "integer"},
+                "context_pct": {"type": "number"},
                 "context_tokens": {"type": "integer"},
                 "context_limit": {"type": "integer"},
+                "context_window_tokens": {"type": "integer"},
+                "auto_compact_tokens": {"type": "integer"},
+                "user_budget_tokens": {"type": "integer"},
+                "runtime_context_window": {"type": "integer"},
+                "next_step_delta_tokens": {"type": "integer"},
+                "measured_base_overhead_tokens": {"type": "integer"},
                 "projected_pct_3": {"type": "number"},
-                "b10_mib": {"type": "number", "default": 0.0},
-                "media_count": {"type": "integer", "default": 0},
+                "b10_mib": {"type": "number"},
+                "media_count": {"type": "integer"},
                 "media_equiv": {"type": "number"},
-                "w5_mib": {"type": "number", "default": 0.0},
-                "drift_count": {"type": "integer", "default": 0},
-                "compact_count": {"type": "integer", "default": 0},
-                "freeze": {"type": "boolean", "default": False},
+                "w5_mib": {"type": "number"},
+                "media_evidence_level": {"type": "string", "enum": ["measured", "estimated", "potential"]},
+                "drift_count": {"type": "integer"},
+                "compact_count": {"type": "integer"},
+                "checkpoint_count": {"type": "integer"},
+                "full_compact_count": {"type": "integer"},
+                "micro_compact_count": {"type": "integer"},
+                "unverified_compacts": {"type": "integer"},
+                "compact_verified": {"type": "boolean"},
+                "compaction_pending": {"type": "boolean"},
+                "freeze": {"type": "boolean"},
                 "freeze_reason": {"type": "string"},
-                "idle_sec": {"type": "number", "default": 0.0},
+                "idle_sec": {"type": "number"},
                 "cache_ttl_sec": {"type": "integer"},
+                "cache_ttl_policy": {"type": "string"},
+                "cache_expires_at": {"type": "number"},
+                "token_semantics": {"type": "string", "enum": ["inclusive", "disjoint", "unknown"]},
+                "last_input_tokens": {"type": "integer"},
+                "last_cache_read_tokens": {"type": "integer"},
+                "last_cache_write_tokens": {"type": "integer"},
+                "last_model_response_epoch": {"type": "number"},
+                "telemetry_as_of": {"type": "number"},
                 "prompt_cache_hit_ratio": {"type": "number"},
-                "depends_on_dynamic_state": {"type": "boolean", "default": False},
-                "state_age_sec": {"type": "integer", "default": 0},
-                "authority_changed": {"type": "boolean", "default": False},
-                "critical_fact_conflict": {"type": "boolean", "default": False},
-                "confirmed_version_pollution": {"type": "boolean", "default": False},
+                "api_price_tier_tokens": {"type": "integer"},
+                "quality_soft_limit_tokens": {"type": "integer"},
+                "quality_hard_limit_tokens": {"type": "integer"},
+                "depends_on_dynamic_state": {"type": "boolean"},
+                "state_age_sec": {"type": "integer"},
+                "authority_changed": {"type": "boolean"},
+                "critical_fact_conflict": {"type": "boolean"},
+                "confirmed_version_pollution": {"type": "boolean"},
                 "file_ref_verified": {"type": "boolean"},
                 "lossless_trim_possible": {"type": "boolean"},
-                "facts_externalized": {"type": "boolean", "default": False},
-                "params_externalized": {"type": "boolean", "default": False},
-                "checkpoint_ready": {"type": "boolean", "default": False},
-                "unconfirmed_external_ops": {"type": "boolean", "default": False},
-                "review_contaminated": {"type": "boolean", "default": False},
-                "review_sealed": {"type": "boolean", "default": False},
+                "facts_externalized": {"type": "boolean"},
+                "params_externalized": {"type": "boolean"},
+                "checkpoint_ready": {"type": "boolean"},
+                "unconfirmed_external_ops": {"type": "boolean"},
+                "next_step_exceeds_capacity": {"type": "boolean"},
+                "review_contaminated": {"type": "boolean"},
+                "review_sealed": {"type": "boolean"},
+                "repeated_edit_or_cmd_count": {"type": "integer"},
+                "dead_end_hits": {"type": "array", "items": {"type": "object"}},
+                "recent_correction_count": {"type": "integer"},
+                "response_bloat_ratio": {"type": "number"},
+                "required_signals_unknown": {"type": "boolean"},
             },
         },
     },
@@ -235,8 +312,8 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         "description": (
             "Render, validate against G1-G5 integrity gates (<=150 lines, decisions, locators, "
             "unique next step, zero secrets), atomically publish a hot handoff snapshot + cold DB entry, "
-            "and return the 10s preference confirmation card and single-line pointer seed. "
-            "Note: Gate G3 requires at least one of live_facts, completed, in_progress, or blockers."
+            "and return the 10s preference confirmation card, single-line pointer seed, and ready-to-run "
+            "`handoff-mem spawn` command. Note: Gate G3 requires at least one of live_facts, completed, in_progress, or blockers."
         ),
         "inputSchema": {
             "type": "object",
@@ -314,10 +391,12 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                 "spawn": {
                     "type": "boolean",
                     "default": False,
-                    "description": "When true with harness='antigravity' and dry_run=false, spawn a pinned takeover conversation.",
+                    "description": "When true with harness='antigravity' and dry_run=false, spawn a takeover conversation.",
                 },
                 "spawn_title": {"type": "string"},
                 "spawn_model": {"type": "string", "default": "pro"},
+                "pin_mode": {"type": "string", "enum": ["auto", "always", "never"]},
+                "source_retire": {"type": "string", "enum": ["mark", "archive", "unpin-only", "none"]},
             },
         },
     },
@@ -381,9 +460,14 @@ def maybe_spawn_antigravity_window(
     pointer_seed: str,
     workspace: str = "",
     spawn_title: Optional[str] = None,
-    spawn_model: str = "pro",
+    spawn_model: Optional[str] = None,
+    pin_mode: Optional[str] = None,
+    source_retire: Optional[str] = None,
+    source_conversation_id: Optional[str] = None,
+    project_id: Optional[str] = None,
+    tags: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
-    """Attempt native Antigravity pinned takeover window spawn with graceful fallback."""
+    """Attempt native Antigravity product.v1.ConversationService takeover with pin inheritance & source retire."""
     if dry_run:
         return {
             "spawn_status": "skipped (dry_run=true)",
@@ -401,14 +485,32 @@ def maybe_spawn_antigravity_window(
             "spawn_status": "skipped (Antigravity local server env not detected)",
             "pointer_seed": pointer_seed,
         }
+
+    eff_pin = pin_mode
+    eff_retire = source_retire
+    if eff_pin is None or eff_retire is None:
+        try:
+            pol = resolve_effective_policy(workspace=workspace or None, harness="antigravity")
+            if eff_pin is None:
+                eff_pin = pol.spawn_pin_mode
+            if eff_retire is None:
+                eff_retire = pol.spawn_source_retire
+        except Exception:
+            eff_pin = eff_pin or "auto"
+            eff_retire = eff_retire or "mark"
+
     title = spawn_title or f"Handoff: {task_id} (rev {revision})"
     workspace_uri = Path(workspace).resolve().as_uri() if workspace else None
     return create_pinned_handoff_conversation(
         title=title,
         seed_prompt=pointer_seed,
         workspace_uri=workspace_uri,
+        project_id=project_id,
         model=spawn_model,
-        pinned=True,
+        tags=tags,
+        pin_mode=eff_pin,
+        source_retire=eff_retire,
+        source_conversation_id=source_conversation_id,
     )
 
 
@@ -420,9 +522,18 @@ class HandoffMemMCPServer:
         *,
         db_path: Union[str, Path],
         hot_dir: Union[str, Path],
+        workspace: Optional[Union[str, Path]] = None,
+        home_dir: Optional[Union[str, Path]] = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.hot_dir = Path(hot_dir)
+        if workspace is not None:
+            self.workspace = Path(workspace).expanduser().resolve()
+        elif self.hot_dir.parent.name == ".handoff-mem":
+            self.workspace = self.hot_dir.parent.parent.resolve()
+        else:
+            self.workspace = Path.cwd().resolve()
+        self.home_dir = Path(home_dir).expanduser() if home_dir is not None else None
         self.db = ColdDB(self.db_path)
         self.initialized = False
 
@@ -432,21 +543,64 @@ class HandoffMemMCPServer:
     def _call_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         if name == "session_status":
             valid_fields = set(SessionMetrics.__dataclass_fields__.keys())
-            filtered: Dict[str, Any] = {}
+            metric_overrides: Dict[str, Any] = {}
+            call_overrides: Dict[str, Any] = {}
+
             for k, v in args.items():
-                if k not in valid_fields or v is None:
+                if v is None:
+                    continue
+                if k == "preset":
+                    call_overrides["preset"] = str(v)
+                    continue
+                if k == "scan_path":
+                    continue
+                if k not in valid_fields:
                     continue
                 if k in _SESSION_INT_FIELDS:
-                    filtered[k] = _parse_strict_int(v, k)
+                    parsed_v: Any = _parse_strict_int(v, k)
                 elif k in _SESSION_FLOAT_FIELDS:
-                    filtered[k] = _parse_strict_float(v, k)
+                    parsed_v = _parse_strict_float(v, k)
                 elif k in _SESSION_BOOL_FIELDS:
-                    filtered[k] = _parse_strict_bool(v, k)
+                    parsed_v = _parse_strict_bool(v, k)
                 else:
-                    filtered[k] = v
+                    parsed_v = v
+
+                if k == "role":
+                    call_overrides["role"] = str(parsed_v)
+                elif k == "billing_mode":
+                    call_overrides["billing_mode"] = str(parsed_v)
+                elif k in ("yellow_pct", "red_pct", "critical_pct", "hysteresis_pct"):
+                    call_overrides[k] = parsed_v
+                else:
+                    metric_overrides[k] = parsed_v
+
+            scan = None
+            scan_path_arg = args.get("scan_path")
+            if isinstance(scan_path_arg, str) and scan_path_arg.strip():
+                h_hint = str(args.get("harness") or "antigravity").strip().lower()
+                if h_hint in ("claude-code", "claude"):
+                    scan = scan_claude_session(scan_path_arg)
+                elif h_hint in ("codex", "codex-cli"):
+                    scan = scan_codex_session(scan_path_arg)
+                else:
+                    scan = scan_antigravity_session(scan_path_arg)
+
             try:
-                metrics = SessionMetrics(**filtered)
-                decision = evaluate_session(metrics)
+                decision, _, _ = evaluate_runtime_session(
+                    scan=scan,
+                    workspace=self.workspace,
+                    home_dir=self.home_dir,
+                    db_path=self.db_path,
+                    harness=args.get("harness"),
+                    model_name=args.get("model_name"),
+                    mode=args.get("mode"),
+                    provider=args.get("provider"),
+                    session_id=args.get("session_id"),
+                    call_overrides=call_overrides,
+                    metric_overrides=metric_overrides,
+                    commit_notification=False,
+                    now=metric_overrides.get("telemetry_as_of"),
+                )
             except (TypeError, ValueError) as exc:
                 raise InvalidParamsError(str(exc)) from exc
             return decision.to_dict()
@@ -605,6 +759,21 @@ class HandoffMemMCPServer:
                 dry_run=dry_run,
             )
             payload = res.to_dict()
+            pol = resolve_effective_policy(
+                workspace=hi.workspace or self.workspace,
+                home_dir=self.home_dir,
+                harness=hi.harness,
+            )
+            eff_pin = str(args.get("pin_mode") or pol.spawn_pin_mode)
+            eff_retire = str(args.get("source_retire") or pol.spawn_source_retire)
+            eff_title = str(args.get("spawn_title") or f"Handoff: {hi.task_id} (rev {hi.revision})")
+            payload["spawn_command"] = build_spawn_command(
+                res.snapshot_path,
+                title=eff_title,
+                pin_mode=eff_pin,
+                source_retire=eff_retire,
+                model=str(args.get("spawn_model") or ""),
+            )
             if spawn_flag:
                 payload["spawn"] = maybe_spawn_antigravity_window(
                     harness=hi.harness,
@@ -612,9 +781,11 @@ class HandoffMemMCPServer:
                     task_id=hi.task_id,
                     revision=hi.revision,
                     pointer_seed=res.pointer_seed,
-                    workspace=hi.workspace,
+                    workspace=hi.workspace or str(self.workspace),
                     spawn_title=args.get("spawn_title"),
-                    spawn_model=str(args.get("spawn_model", "pro")),
+                    spawn_model=args.get("spawn_model"),
+                    pin_mode=eff_pin,
+                    source_retire=eff_retire,
                 )
             return payload
 
@@ -764,7 +935,6 @@ class HandoffMemMCPServer:
             if not stripped:
                 continue
 
-            # Auto-detect LSP-style Content-Length framing (byte-accurate for UTF-8 CJK)
             if stripped.lower().startswith(b"content-length:"):
                 use_content_length = True
                 try:
@@ -780,14 +950,12 @@ class HandoffMemMCPServer:
                     self._write_response(stdout, err_resp, use_content_length=True)
                     continue
 
-                # Consume remaining headers up to blank line (\r\n or \n)
                 while True:
                     hdr = stdin.readline(8192)
                     if not hdr or hdr in (b"\r\n", b"\n"):
                         break
 
                 if byte_length > MAX_FRAME_BYTES:
-                    # Drain oversized frame cleanly in bounded chunks so stream stays synced
                     remaining = byte_length
                     while remaining > 0:
                         skipped = stdin.read(min(65_536, remaining))
@@ -895,7 +1063,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     db_path, hot_dir = resolve_default_paths(workspace=args.workspace, db=args.db)
-    server = HandoffMemMCPServer(db_path=db_path, hot_dir=hot_dir)
+    server = HandoffMemMCPServer(db_path=db_path, hot_dir=hot_dir, workspace=args.workspace)
     try:
         server.serve_streams(sys.stdin.buffer, sys.stdout.buffer)
     finally:

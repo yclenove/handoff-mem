@@ -1,13 +1,35 @@
-"""Exclusive 4-dimensional session governance engine (A x F x W5 x Prompt Cache TTL)."""
+"""Pure-function v0.3.0 session governance engine (Capacity x Flow x Media Evidence x Honest Cache x Compaction x Drift).
+
+Design invariants:
+- Pure deterministic function (`evaluate_session`) — zero filesystem writes or side effects.
+- Unified (Harness x Model x Mode) effective window resolution (`capabilities.py`), never clamping away overflow.
+- Honest Cache telemetry (`cache.py`) — never fabricates WARM countdowns or speculative discount claims.
+- Balanced capacity baseline: 70% YELLOW / 85% RED / 95% Critical with 5% hysteresis recovery.
+- Recoverable compaction state machine: CHECKPOINT_ONLY never fires RED; verified compacts reset `unverified_compacts`.
+- Media evidence levels: directory-only `potential` media advises without forcing RED.
+- Zero-LLM local drift (`drift.py`): 35-64 recommends 5-line `RESTORE` anchor card; >=65 recommends `HANDOFF`.
+"""
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
+from handoff_mem.cache import CacheEvidence, evaluate_cache_evidence
+from handoff_mem.capabilities import (
+    BillingTierAssessment,
+    WindowResolution,
+    evaluate_api_price_tier,
+    resolve_effective_window,
+)
+from handoff_mem.config import CONFIG_PRESETS
+from handoff_mem.drift import DriftAssessment, evaluate_drift
 from handoff_mem.models import (
     Action,
     CompactGuardResult,
+    CompactionKind,
     HarnessCapabilities,
+    LimitSource,
+    MediaEvidenceLevel,
     Phase,
     PolicyDecision,
     RolePolicy,
@@ -17,7 +39,7 @@ from handoff_mem.models import (
 )
 
 # ---------------------------------------------------------------------------
-# Built-in 6 Role Profiles
+# Built-in 6 Role Profiles + Conservative Unresolved Fallback
 # ---------------------------------------------------------------------------
 
 ROLE_POLICIES: Dict[str, RolePolicy] = {
@@ -27,17 +49,17 @@ ROLE_POLICIES: Dict[str, RolePolicy] = {
         priority_order="A>F>C",
         n_yellow=24,
         n_red=50,
-        u_yellow=45.0,
-        u_red=68.0,
+        u_yellow=70.0,
+        u_red=85.0,
         b10_yellow_mib=12.0,
         b10_red_mib=48.0,
         me_yellow=2.0,
         me_red=5.0,
         w5_yellow_mib=4.0,
         w5_red_mib=16.0,
-        state_ttl_sec=28_800,  # 8 hours
+        state_ttl_sec=28_800,
         allow_compact=True,
-        cache_ttl_sec=360,  # 6 min thermal window
+        cache_ttl_sec=360,
         protect_warm_cache=True,
         code_search_disable_rerank=False,
         isolate_context=False,
@@ -49,19 +71,19 @@ ROLE_POLICIES: Dict[str, RolePolicy] = {
         priority_order="F>A>C",
         n_yellow=32,
         n_red=75,
-        u_yellow=58.0,
-        u_red=78.0,
+        u_yellow=70.0,
+        u_red=85.0,
         b10_yellow_mib=32.0,
         b10_red_mib=128.0,
         me_yellow=4.0,
         me_red=10.0,
         w5_yellow_mib=8.0,
         w5_red_mib=32.0,
-        state_ttl_sec=14_400,  # 4 hours
+        state_ttl_sec=14_400,
         allow_compact=True,
-        cache_ttl_sec=300,  # 5 min thermal window
+        cache_ttl_sec=300,
         protect_warm_cache=True,
-        code_search_disable_rerank=True,  # prose rerank hurts code lookup
+        code_search_disable_rerank=True,
         isolate_context=False,
         preserve_verbatim_anchors=False,
     ),
@@ -71,15 +93,15 @@ ROLE_POLICIES: Dict[str, RolePolicy] = {
         priority_order="C>A>F",
         n_yellow=6,
         n_red=18,
-        u_yellow=32.0,
-        u_red=58.0,
+        u_yellow=70.0,
+        u_red=85.0,
         b10_yellow_mib=24.0,
         b10_red_mib=96.0,
         me_yellow=2.0,
         me_red=5.0,
         w5_yellow_mib=8.0,
         w5_red_mib=32.0,
-        state_ttl_sec=7_200,  # 2 hours
+        state_ttl_sec=7_200,
         allow_compact=False,
         cache_ttl_sec=300,
         protect_warm_cache=True,
@@ -93,16 +115,16 @@ ROLE_POLICIES: Dict[str, RolePolicy] = {
         priority_order="F>A>C",
         n_yellow=45,
         n_red=100,
-        u_yellow=62.0,
-        u_red=82.0,
+        u_yellow=70.0,
+        u_red=85.0,
         b10_yellow_mib=8.0,
         b10_red_mib=32.0,
         me_yellow=2.0,
         me_red=5.0,
         w5_yellow_mib=2.0,
         w5_red_mib=8.0,
-        state_ttl_sec=86_400,  # 24 hours
-        allow_compact=False,  # /compact destroys voice, cadence, and phrasing
+        state_ttl_sec=86_400,
+        allow_compact=False,
         cache_ttl_sec=300,
         protect_warm_cache=True,
         code_search_disable_rerank=False,
@@ -115,18 +137,18 @@ ROLE_POLICIES: Dict[str, RolePolicy] = {
         priority_order="A>F>C",
         n_yellow=10,
         n_red=25,
-        u_yellow=35.0,
-        u_red=55.0,
+        u_yellow=70.0,
+        u_red=85.0,
         b10_yellow_mib=12.0,
         b10_red_mib=48.0,
         me_yellow=1.0,
         me_red=3.0,
         w5_yellow_mib=4.0,
         w5_red_mib=16.0,
-        state_ttl_sec=60,  # 60s hard live-state TTL
+        state_ttl_sec=60,
         allow_compact=False,
         cache_ttl_sec=300,
-        protect_warm_cache=False,  # accuracy & live freshness override cache
+        protect_warm_cache=False,
         code_search_disable_rerank=False,
         isolate_context=False,
         preserve_verbatim_anchors=False,
@@ -137,20 +159,42 @@ ROLE_POLICIES: Dict[str, RolePolicy] = {
         priority_order="A>C>F",
         n_yellow=1,
         n_red=2,
-        u_yellow=35.0,
-        u_red=60.0,
+        u_yellow=70.0,
+        u_red=85.0,
         b10_yellow_mib=16.0,
         b10_red_mib=64.0,
         me_yellow=2.0,
         me_red=5.0,
         w5_yellow_mib=4.0,
         w5_red_mib=16.0,
-        state_ttl_sec=1_800,  # 30 minutes
+        state_ttl_sec=1_800,
         allow_compact=False,
         cache_ttl_sec=0,
         protect_warm_cache=False,
         code_search_disable_rerank=False,
-        isolate_context=True,  # mandatory 0-context isolation
+        isolate_context=True,
+        preserve_verbatim_anchors=False,
+    ),
+    RoleProfileName.UNRESOLVED.value: RolePolicy(
+        name="unresolved",
+        label="Unresolved Session Role (Conservative)",
+        priority_order="A>F>C",
+        n_yellow=30,
+        n_red=75,
+        u_yellow=70.0,
+        u_red=85.0,
+        b10_yellow_mib=24.0,
+        b10_red_mib=96.0,
+        me_yellow=3.0,
+        me_red=8.0,
+        w5_yellow_mib=8.0,
+        w5_red_mib=32.0,
+        state_ttl_sec=14_400,
+        allow_compact=False,
+        cache_ttl_sec=300,
+        protect_warm_cache=True,
+        code_search_disable_rerank=False,
+        isolate_context=False,
         preserve_verbatim_anchors=False,
     ),
 }
@@ -176,11 +220,12 @@ ROLE_ALIASES: Dict[str, str] = {
     "audit": "critic",
     "blind-audit": "critic",
     "qa": "critic",
+    "unknown": "unresolved",
 }
 
 
 # ---------------------------------------------------------------------------
-# Built-in 6 Harness Presets
+# Built-in 6 Harness Presets (conservative window fields; detailed model rules live in capabilities.py)
 # ---------------------------------------------------------------------------
 
 HARNESS_PRESETS: Dict[str, HarnessCapabilities] = {
@@ -189,36 +234,42 @@ HARNESS_PRESETS: Dict[str, HarnessCapabilities] = {
         supports_file_ref=False,
         auto_compress_media=False,
         supports_subagent=True,
-        auto_compact_limit=1_000_000,
-        effective_context_tokens=1_000_000,
+        auto_compact_limit=None,
+        effective_context_tokens=None,
         lossless_trim_possible=False,
         compact_observable=False,
         hook_stdout_max_chars=None,
         supports_new_session_api=True,
+        default_billing_mode="subscription",
+        default_token_semantics="disjoint",
     ),
     "claude-code": HarnessCapabilities(
         name="claude-code",
         supports_file_ref=False,
         auto_compress_media=True,
         supports_subagent=True,
-        auto_compact_limit=400_000,  # 400K default auto-compact threshold
+        auto_compact_limit=400_000,
         effective_context_tokens=400_000,
         lossless_trim_possible=False,
         compact_observable=True,
         hook_stdout_max_chars=10_000,
         supports_new_session_api=False,
+        default_billing_mode="subscription",
+        default_token_semantics="disjoint",
     ),
     "codex": HarnessCapabilities(
         name="codex",
         supports_file_ref=False,
         auto_compress_media=True,
         supports_subagent=True,
-        auto_compact_limit=272_000,  # 272K tier alignment
+        auto_compact_limit=272_000,
         effective_context_tokens=272_000,
         lossless_trim_possible=False,
         compact_observable=True,
         hook_stdout_max_chars=None,
         supports_new_session_api=False,
+        default_billing_mode="subscription",
+        default_token_semantics="inclusive",
     ),
     "cursor": HarnessCapabilities(
         name="cursor",
@@ -231,30 +282,50 @@ HARNESS_PRESETS: Dict[str, HarnessCapabilities] = {
         compact_observable=False,
         hook_stdout_max_chars=None,
         supports_new_session_api=False,
+        default_billing_mode="subscription",
+        default_token_semantics="disjoint",
     ),
     "cline": HarnessCapabilities(
         name="cline",
         supports_file_ref=False,
         auto_compress_media=False,
         supports_subagent=False,
-        auto_compact_limit=200_000,
-        effective_context_tokens=200_000,
+        auto_compact_limit=None,
+        effective_context_tokens=None,
         lossless_trim_possible=False,
         compact_observable=False,
         hook_stdout_max_chars=None,
         supports_new_session_api=False,
+        default_billing_mode="api",
+        default_token_semantics="disjoint",
     ),
     "opencode": HarnessCapabilities(
         name="opencode",
         supports_file_ref=False,
         auto_compress_media=False,
         supports_subagent=True,
-        auto_compact_limit=200_000,
-        effective_context_tokens=200_000,
+        auto_compact_limit=None,
+        effective_context_tokens=None,
         lossless_trim_possible=True,
         compact_observable=True,
         hook_stdout_max_chars=None,
         supports_new_session_api=False,
+        default_billing_mode="api",
+        default_token_semantics="disjoint",
+    ),
+    "direct-api": HarnessCapabilities(
+        name="direct-api",
+        supports_file_ref=False,
+        auto_compress_media=False,
+        supports_subagent=False,
+        auto_compact_limit=None,
+        effective_context_tokens=None,
+        lossless_trim_possible=False,
+        compact_observable=False,
+        hook_stdout_max_chars=None,
+        supports_new_session_api=False,
+        default_billing_mode="api",
+        default_token_semantics="disjoint",
     ),
 }
 
@@ -264,6 +335,8 @@ HARNESS_ALIASES: Dict[str, str] = {
     "codex-cli": "codex",
     "codex_cli": "codex",
     "agy": "antigravity",
+    "api": "direct-api",
+    "direct_api": "direct-api",
 }
 
 
@@ -296,8 +369,41 @@ def get_harness_preset(harness: str) -> HarnessCapabilities:
 
 
 # ---------------------------------------------------------------------------
-# 8-Item /compact Guard
+# Compaction Helpers & 8-Item /compact Guard
 # ---------------------------------------------------------------------------
+
+
+def _resolve_compaction_state(metrics: SessionMetrics) -> Dict[str, Any]:
+    """Build normalized 4-field compaction summary (`checkpoint_count`, `full_compact_count`, `unverified_compacts`, `verification`)."""
+    full_count = (
+        int(metrics.full_compact_count)
+        if metrics.full_compact_count > 0
+        else int(metrics.compact_count)
+    )
+    if metrics.compact_verified:
+        unverified = 0
+    elif metrics.unverified_compacts is not None:
+        unverified = max(0, int(metrics.unverified_compacts))
+    else:
+        unverified = max(0, full_count)
+
+    return {
+        "checkpoint_count": max(0, int(metrics.checkpoint_count)),
+        "full_compact_count": max(0, full_count),
+        "micro_compact_count": max(0, int(metrics.micro_compact_count)),
+        "unverified_compacts": unverified,
+        "context_epoch": max(0, int(metrics.context_epoch)),
+        "compaction_pending": bool(metrics.compaction_pending),
+        "last_compact_id": metrics.last_compact_id,
+        "last_compact_kind": metrics.last_compact_kind or (
+            CompactionKind.COMPACT_UNKNOWN.value if full_count > 0 else ""
+        ),
+        "verification": {
+            "verified": bool(metrics.compact_verified or (full_count > 0 and unverified == 0)),
+            "last_compact_id": metrics.last_compact_id,
+            "last_compact_kind": metrics.last_compact_kind,
+        },
+    }
 
 
 def evaluate_compact_guard(
@@ -308,13 +414,12 @@ def evaluate_compact_guard(
 ) -> CompactGuardResult:
     """Evaluate the mandatory 8-item gate before allowing /compact.
 
-    All 8 checks must pass. Compact is strictly forbidden when:
-    - consecutive active compacts >= 2 (or >= 1 for starting another active compact)
-    - unresolved fact conflict / drift or stale ops dynamic state exists
-    - role disallows compact (writing, critic, ops, visual)
-    - session is RED/BLOCKED, frozen, has media, lacks externalized facts/params,
-      or has unconfirmed external operations.
+    Item 8 uses recoverable `unverified_compacts == 0 and not unconfirmed_external_ops`:
+    verified compacts recover cleanly, while unverified chained compacts block lossy /compact.
     """
+    comp_state = _resolve_compaction_state(metrics)
+    unverified_compacts = int(comp_state["unverified_compacts"])
+
     pure_text = (
         metrics.is_pure_text if metrics.is_pure_text is not None else (metrics.media_count == 0)
     )
@@ -323,7 +428,9 @@ def evaluate_compact_guard(
     )
     ops_expired = policy.name == "ops" and metrics.state_age_sec >= policy.state_ttl_sec
     telemetry_unknown = bool(
-        metrics.required_signals_unknown or metrics.telemetry_confidence == "unknown"
+        metrics.required_signals_unknown
+        or metrics.telemetry_confidence == "unknown"
+        or zone == Zone.UNKNOWN
     )
 
     checks: Dict[str, bool] = {
@@ -343,7 +450,7 @@ def evaluate_compact_guard(
         "6_params_and_locators_externalized": bool(metrics.params_externalized),
         "7_decisions_and_redlines_externalized": bool(metrics.facts_externalized),
         "8_fresh_compact_chain_and_confirmed_ops": bool(
-            metrics.compact_count == 0 and (not metrics.unconfirmed_external_ops)
+            unverified_compacts == 0 and (not metrics.unconfirmed_external_ops)
         ),
     }
 
@@ -360,7 +467,7 @@ def evaluate_compact_guard(
         "6_params_and_locators_externalized": "Exact parameters, versions, and file locators are not externalized.",
         "7_decisions_and_redlines_externalized": "Locked decisions, rejections, and prohibitions are not externalized.",
         "8_fresh_compact_chain_and_confirmed_ops": (
-            "Consecutive compact limit reached (use structured handoff instead of summary chaining) "
+            "Unverified compaction(s) present (verify decisions/redlines first or use structured handoff) "
             "or external operations remain unconfirmed."
         ),
     }
@@ -387,40 +494,25 @@ def evaluate_compact_guard(
 
 
 # ---------------------------------------------------------------------------
-# Prompt Cache Thermal Window Helper
-# ---------------------------------------------------------------------------
-
-
-def _evaluate_cache_window(
-    metrics: SessionMetrics,
-    policy: RolePolicy,
-) -> Tuple[str, float, int]:
-    """Return (cache_state, remaining_sec, effective_ttl_sec)."""
-    ttl = policy.cache_ttl_sec if metrics.cache_ttl_sec is None else metrics.cache_ttl_sec
-    if ttl <= 0 or not policy.protect_warm_cache or metrics.prompt_cache_hit_ratio == 0.0:
-        return "disabled", 0.0, max(0, ttl)
-    if metrics.idle_sec >= ttl:
-        return "cold", 0.0, ttl
-    return "warm", max(0.0, float(ttl) - float(metrics.idle_sec)), ttl
-
-
-# ---------------------------------------------------------------------------
 # Status Line Renderer
 # ---------------------------------------------------------------------------
 
 
 def _format_status_line(
+    *,
     zone: Zone,
     action: Action,
     phase: Phase,
     role: str,
-    context_pct: float,
+    context_pct: Optional[float],
+    remaining_tokens: Optional[int],
+    window_source: str,
     w5_mib: float,
     media_equiv: float,
-    cache_state: str,
-    cache_remaining_sec: float,
-    idle_sec: float,
-    compact_count: int,
+    media_level: str,
+    cache_ev: CacheEvidence,
+    full_compacts: int,
+    unverified_compacts: int,
     hint: str = "",
 ) -> str:
     icon_map = {
@@ -430,18 +522,31 @@ def _format_status_line(
         Zone.BLOCKED: "[BLOCKED]",
         Zone.UNKNOWN: "[UNKNOWN]",
     }
-    parts = [
-        f"{icon_map[zone]} {role.upper()}",
-        f"Ctx {context_pct:.0f}%",
-    ]
+    parts = [f"{icon_map[zone]} {role.upper()}"]
+    if context_pct is not None:
+        rem_txt = f" ({remaining_tokens / 1000.0:.1f}K left)" if remaining_tokens is not None else ""
+        parts.append(f"Ctx {context_pct:.1f}%{rem_txt} [{window_source}]")
+    else:
+        parts.append(f"Ctx UNKNOWN [{window_source}]")
+
     if media_equiv > 0 or w5_mib > 0:
         parts.append(f"Me {media_equiv:.1f}")
-        parts.append(f"W5 {w5_mib:.1f}MiB")
-    if cache_state == "warm":
-        parts.append(f"Cache WARM ({int(cache_remaining_sec)}s)")
-    elif cache_state == "cold":
-        parts.append(f"Cache COLD ({int(idle_sec)}s)")
-    parts.append(f"Compact {compact_count}")
+        parts.append(f"W5 {w5_mib:.1f}MiB ({media_level})")
+
+    if cache_ev.expires_at is not None and cache_ev.remaining_sec is not None and cache_ev.forecast == "WARM":
+        parts.append(f"Cache WARM (~{int(cache_ev.remaining_sec)}s)")
+    elif cache_ev.forecast in ("LIKELY_WARM", "LIKELY_COLD", "COLD") and cache_ev.idle_sec is not None:
+        parts.append(f"Cache {cache_ev.forecast} (idle {int(cache_ev.idle_sec)}s)")
+    elif cache_ev.last_request.status in ("HIT", "MISS"):
+        parts.append(f"Cache {cache_ev.last_request.status}/{cache_ev.forecast}")
+    else:
+        parts.append(f"Cache {cache_ev.forecast}")
+
+    if full_compacts > 0 or unverified_compacts > 0:
+        parts.append(f"Compact {full_compacts} (unverified {unverified_compacts})")
+    else:
+        parts.append("Compact 0")
+
     if phase == Phase.WAIT_SAFE:
         parts.append("WAIT_SAFE")
     action_str = action.value if not hint else f"{action.value} ({hint})"
@@ -450,7 +555,7 @@ def _format_status_line(
 
 
 # ---------------------------------------------------------------------------
-# Main 4D Decision Engine
+# Main Pure-Function v0.3.0 Governance Engine
 # ---------------------------------------------------------------------------
 
 
@@ -460,30 +565,131 @@ def evaluate_session(
     policy_override: Optional[RolePolicy] = None,
     harness_override: Optional[HarnessCapabilities] = None,
 ) -> PolicyDecision:
-    """Evaluate a session across A (accuracy) x F (flow) x W5 (media wire) x Cache TTL.
-
-    Returns a deterministic PolicyDecision with Zone, Action (KEEP/TRIM/COMPACT/HANDOFF),
-    Phase, readable reasons, suggestions, 8-item CompactGuardResult, and a 1-line status bar.
-    """
+    """Evaluate a session deterministically across capacity, flow, media evidence, honest cache, compaction, billing, and local drift."""
     policy = policy_override or get_role_policy(metrics.role)
     caps = harness_override or get_harness_preset(metrics.harness)
 
-    # Effective context percentage
-    effective_limit = (
-        metrics.context_limit
-        or caps.auto_compact_limit
-        or caps.effective_context_tokens
-        or 200_000
-    )
-    if metrics.context_pct > 0.0:
-        u = float(metrics.context_pct)
-    elif metrics.context_tokens is not None and effective_limit > 0:
-        u = (float(metrics.context_tokens) / float(effective_limit)) * 100.0
-    else:
-        u = 0.0
-    u3 = float(metrics.projected_pct_3) if metrics.projected_pct_3 is not None else u
+    # Preset capacity thresholds with 5% hysteresis recovery
+    preset_defaults = CONFIG_PRESETS.get(metrics.preset_name, CONFIG_PRESETS["balanced"])
+    yellow_pct = float(metrics.yellow_pct if metrics.yellow_pct is not None else preset_defaults["yellow_pct"])
+    red_pct = float(metrics.red_pct if metrics.red_pct is not None else preset_defaults["red_pct"])
+    critical_pct = float(metrics.critical_pct if metrics.critical_pct is not None else preset_defaults["critical_pct"])
+    hysteresis_pct = float(metrics.hysteresis_pct if metrics.hysteresis_pct is not None else preset_defaults["hysteresis_pct"])
 
-    # Media risk equivalent with 4D harness capability discount
+    # Resolve compaction state (7-class / 4-field model)
+    compaction = _resolve_compaction_state(metrics)
+    full_compacts = int(compaction["full_compact_count"])
+    unverified_compacts = int(compaction["unverified_compacts"])
+
+    # Resolve effective working window W = min_known(C, A, B)
+    # Honor legacy `metrics.context_limit` as manual/explicit limit when provided directly.
+    manual_lim = metrics.manual_context_limit
+    if manual_lim is None and metrics.context_limit is not None and metrics.context_limit > 0:
+        # Distinguish direct manual override vs preset-filled limit
+        if metrics.runtime_context_window is None and metrics.context_window_tokens is None:
+            manual_lim = int(metrics.context_limit)
+
+    used_tokens: Optional[int] = (
+        None if metrics.compaction_pending else (
+            int(metrics.context_tokens) if metrics.context_tokens is not None else None
+        )
+    )
+
+    win: WindowResolution = resolve_effective_window(
+        harness=caps.name,
+        model_name=metrics.model_name,
+        mode=metrics.mode,
+        used_tokens=used_tokens,
+        manual_context_limit=manual_lim,
+        context_window_tokens=metrics.context_window_tokens,
+        auto_compact_tokens=metrics.auto_compact_tokens,
+        user_budget_tokens=metrics.user_budget_tokens,
+        runtime_context_window=metrics.runtime_context_window,
+        host_config_compact_limit=metrics.host_config_compact_limit,
+        measured_base_overhead_tokens=metrics.measured_base_overhead_tokens,
+    )
+
+    # Compute effective context percentage U without fabricating or truncating away real overflow
+    u: Optional[float] = None
+    if not metrics.compaction_pending:
+        if win.utilization_pct is not None:
+            u = win.utilization_pct
+        elif metrics.context_pct is not None:
+            u = round(float(metrics.context_pct), 2)
+            # Backfill remaining tokens if an effective limit is known alongside explicit pct
+            if win.effective_limit_tokens is not None and used_tokens is None:
+                est_u = int(round((u / 100.0) * win.effective_limit_tokens))
+                win.used_tokens = est_u
+                win.remaining_tokens = win.effective_limit_tokens - est_u
+
+    remaining_tokens = win.remaining_tokens
+    effective_limit = win.effective_limit_tokens
+    tokens_to_red: Optional[int] = None
+    if effective_limit is not None and win.used_tokens is not None:
+        red_target = int(round((red_pct / 100.0) * effective_limit))
+        tokens_to_red = red_target - int(win.used_tokens)
+
+    # Only compute projected_pct when a credible next-step delta (or explicit projected_pct_3) is supplied
+    projected_pct: Optional[float] = None
+    next_step_overflow = False
+    if (
+        metrics.next_step_delta_tokens is not None
+        and metrics.next_step_delta_tokens > 0
+        and win.used_tokens is not None
+        and effective_limit is not None
+        and effective_limit > 0
+    ):
+        projected_pct = round(
+            (float(win.used_tokens + metrics.next_step_delta_tokens) / float(effective_limit)) * 100.0,
+            2,
+        )
+        if remaining_tokens is not None and int(metrics.next_step_delta_tokens) >= int(remaining_tokens):
+            next_step_overflow = True
+    elif metrics.projected_pct_3 is not None:
+        projected_pct = round(float(metrics.projected_pct_3), 2)
+
+    # Honest Cache evidence
+    cache_ev: CacheEvidence = evaluate_cache_evidence(
+        harness=caps.name,
+        provider=metrics.provider,
+        token_semantics=metrics.token_semantics or caps.default_token_semantics,
+        last_input_tokens=metrics.last_input_tokens,
+        last_cache_read_tokens=metrics.last_cache_read_tokens,
+        last_cache_write_tokens=metrics.last_cache_write_tokens,
+        idle_sec=metrics.idle_sec,
+        last_model_response_epoch=metrics.last_model_response_epoch,
+        now_epoch=metrics.telemetry_as_of,
+        cache_expires_at=metrics.cache_expires_at,
+        cache_ttl_sec=metrics.cache_ttl_sec,
+        cache_ttl_policy=metrics.cache_ttl_policy,
+        cache_ttl_source=metrics.cache_ttl_source,
+        role_protect_warm_cache=policy.protect_warm_cache,
+        role_cache_ttl_sec=policy.cache_ttl_sec,
+        prompt_cache_hit_ratio=metrics.prompt_cache_hit_ratio,
+    )
+
+    # P1-1 Billing & API price tier assessment
+    billable_in = cache_ev.last_request.normalized_input_tokens
+    if billable_in is None:
+        billable_in = win.used_tokens
+    billing: BillingTierAssessment = evaluate_api_price_tier(
+        harness=caps.name,
+        provider=metrics.provider,
+        model_name=metrics.model_name,
+        billing_mode=metrics.billing_mode,
+        billable_input_tokens=billable_in,
+        configured_tier_tokens=metrics.api_price_tier_tokens,
+    )
+
+    # P1-2 Media evidence level & risk equivalent Me
+    media_level = (metrics.media_evidence_level or MediaEvidenceLevel.MEASURED.value).strip().lower()
+    if media_level not in (
+        MediaEvidenceLevel.MEASURED.value,
+        MediaEvidenceLevel.ESTIMATED.value,
+        MediaEvidenceLevel.POTENTIAL.value,
+    ):
+        media_level = MediaEvidenceLevel.MEASURED.value
+
     if metrics.media_equiv is not None:
         me = float(metrics.media_equiv)
     else:
@@ -499,11 +705,64 @@ def evaluate_session(
         else metrics.lossless_trim_possible
     )
 
-    cache_state, cache_remaining, cache_ttl = _evaluate_cache_window(metrics, policy)
+    media_evidence_dict = {
+        "level": media_level,
+        "media_count": int(metrics.media_count),
+        "media_equiv": me,
+        "b10_mib": metrics.b10_mib,
+        "w5_mib": metrics.w5_mib,
+        "can_force_red": media_level != MediaEvidenceLevel.POTENTIAL.value,
+    }
+
+    # P1-3 Zero-LLM local drift evaluation
+    drift: DriftAssessment = evaluate_drift(
+        dead_end_hits=metrics.dead_end_hits,
+        repeated_edit_or_cmd_count=metrics.repeated_edit_or_cmd_count,
+        unverified_compacts=unverified_compacts,
+        recent_correction_count=metrics.recent_correction_count,
+        response_bloat_ratio=metrics.response_bloat_ratio,
+        drift_anchors=metrics.drift_anchors,
+        scope=metrics.scope or None,
+        multi_scope_unbound=metrics.multi_scope_unbound,
+    )
 
     reasons: List[str] = []
     reason_codes: List[str] = []
     suggestions: List[str] = []
+    diagnostics: Dict[str, Any] = {
+        "drift_observations": drift.diagnostics,
+        "window_notes": list(win.notes),
+        "cache_notes": list(cache_ev.notes),
+    }
+
+    # Propagate non-blocking integrity signals
+    if win.limit_conflict:
+        reason_codes.append("LIMIT_CONFLICT")
+        reasons.append(win.conflict_detail)
+    for rc in cache_ev.reason_codes:
+        if rc not in reason_codes:
+            reason_codes.append(rc)
+        if rc == "TOKEN_SEMANTICS_CONFLICT":
+            reasons.append("Token usage semantics conflict detected (cache_read > normalized_input); refusing to clamp.")
+    if billing.reason_code:
+        reason_codes.append(billing.reason_code)
+        reasons.append(billing.note)
+    for rc in drift.reason_codes:
+        if rc not in reason_codes:
+            reason_codes.append(rc)
+
+    resolved_policy_summary = {
+        "preset": metrics.preset_name,
+        "role": policy.name,
+        "yellow_pct": yellow_pct,
+        "red_pct": red_pct,
+        "critical_pct": critical_pct,
+        "hysteresis_pct": hysteresis_pct,
+        "billing_mode": billing.billing_mode,
+        "notifications": metrics.notifications_enabled,
+        "quality_soft_limit_tokens": metrics.quality_soft_limit_tokens,
+        "quality_hard_limit_tokens": metrics.quality_hard_limit_tokens,
+    }
 
     def _finish(
         zone: Zone,
@@ -512,6 +771,7 @@ def evaluate_session(
         hint: str = "",
         wait_safe: bool = False,
         handoff_due: bool = False,
+        restore_card: str = "",
     ) -> PolicyDecision:
         guard = evaluate_compact_guard(metrics, policy, zone, caps)
         status_line = _format_status_line(
@@ -520,12 +780,14 @@ def evaluate_session(
             phase=phase,
             role=policy.name,
             context_pct=u,
+            remaining_tokens=remaining_tokens,
+            window_source=win.window_source,
             w5_mib=metrics.w5_mib,
             media_equiv=me,
-            cache_state=cache_state,
-            cache_remaining_sec=cache_remaining,
-            idle_sec=metrics.idle_sec,
-            compact_count=metrics.compact_count,
+            media_level=media_level,
+            cache_ev=cache_ev,
+            full_compacts=full_compacts,
+            unverified_compacts=unverified_compacts,
             hint=hint,
         )
         return PolicyDecision(
@@ -534,10 +796,10 @@ def evaluate_session(
             phase=phase,
             role=policy.name,
             harness=caps.name,
-            cache_state=cache_state,
-            cache_remaining_sec=cache_remaining,
+            cache_state=cache_ev.legacy_state,
+            cache_remaining_sec=cache_ev.remaining_sec,
             media_equiv=me,
-            effective_context_pct=round(u, 2),
+            effective_context_pct=round(u, 2) if u is not None else None,
             reasons=reasons,
             reason_codes=reason_codes,
             suggestions=suggestions,
@@ -545,6 +807,21 @@ def evaluate_session(
             status_line=status_line,
             wait_for_safe_checkpoint=wait_safe,
             handoff_due=handoff_due,
+            effective_context_limit=effective_limit,
+            remaining_tokens=remaining_tokens,
+            tokens_to_red=tokens_to_red,
+            projected_pct=projected_pct,
+            window_source=win.window_source,
+            window_resolution=win.to_dict(),
+            telemetry_as_of=metrics.telemetry_as_of,
+            cache_evidence=cache_ev.to_dict(),
+            compaction=compaction,
+            drift=drift.to_dict(),
+            billing=billing.to_dict(),
+            media_evidence=media_evidence_dict,
+            resolved_policy=resolved_policy_summary,
+            diagnostics=diagnostics,
+            restore_card=restore_card,
         )
 
     # 1. Independent blind audit (critic) rules take highest precedence
@@ -626,70 +903,123 @@ def evaluate_session(
             hint="verify live authority",
         )
 
-    # 4. Hard structural limits: hard capacity exhaustion ALWAYS overrides regardless of harness trim!
+    # 4. Detect genuine missing / pending telemetry BEFORE fabricating GREEN!
+    no_telemetry_signals = (
+        metrics.has_telemetry is False
+        or metrics.required_signals_unknown
+        or (
+            u is None
+            and win.used_tokens is None
+            and metrics.effective_turns == 0
+            and metrics.media_count == 0
+            and metrics.w5_mib == 0.0
+            and (not metrics.next_step_exceeds_capacity)
+            and drift.recommended_action is None
+            and (not metrics.depends_on_dynamic_state)
+        )
+    )
+    if metrics.compaction_pending and u is None and drift.recommended_action is None:
+        reason_codes.append("COMPACT_PENDING")
+        reasons.append(
+            "Compaction just occurred; pre-compaction token snapshot was cleared while awaiting the next model usage."
+        )
+        return _finish(
+            Zone.UNKNOWN,
+            Action.KEEP,
+            Phase.WATCH,
+            hint="awaiting post-compact usage",
+        )
+    if no_telemetry_signals:
+        reason_codes.append("INSUFFICIENT_TELEMETRY")
+        reasons.append("Core session telemetry unavailable; reporting UNKNOWN instead of fabricating GREEN.")
+        return _finish(
+            Zone.UNKNOWN,
+            Action.KEEP,
+            Phase.WATCH,
+            hint="telemetry incomplete",
+        )
+
+    # 5. Hard structural limits (capacity exhaustion, next-step overflow, user quality hard limit, high drift)
     hard_red = False
-    if metrics.next_step_exceeds_capacity or u >= 100.0:
+    if metrics.next_step_exceeds_capacity or next_step_overflow or (u is not None and u >= 100.0):
         hard_red = True
-        reason_codes.append("CAPACITY_LIMIT")
+        if next_step_overflow:
+            reason_codes.append("NEXT_STEP_OVERFLOW")
+            reasons.append(
+                f"Expected next-step delta ({metrics.next_step_delta_tokens:,} tokens) meets or exceeds "
+                f"remaining headroom ({remaining_tokens:,} tokens)."
+            )
+        else:
+            reason_codes.append("CAPACITY_LIMIT")
+            reasons.append(
+                f"Hard context capacity limit reached (context {u if u is not None else 100.0:.1f}%, "
+                f"next_step_exceeds_capacity={metrics.next_step_exceeds_capacity}); structured handoff required."
+            )
+
+    if (
+        metrics.quality_hard_limit_tokens is not None
+        and metrics.quality_hard_limit_tokens > 0
+        and win.used_tokens is not None
+        and win.used_tokens >= metrics.quality_hard_limit_tokens
+    ):
+        hard_red = True
+        reason_codes.append("QUALITY_HARD_LIMIT")
         reasons.append(
-            f"Hard context capacity limit reached (context {u:.1f}%, "
-            f"next_step_exceeds_capacity={metrics.next_step_exceeds_capacity}); "
-            "immediate structured handoff required (never KEEP in GREEN)."
+            f"Context tokens ({win.used_tokens:,}) reached user-configured quality hard limit "
+            f"({metrics.quality_hard_limit_tokens:,})."
         )
 
-    if metrics.compact_count >= 2 and metrics.has_remaining_work:
+    # Capacity primary axis with 5% hysteresis recovery (applies to YELLOW recovery from BOTH YELLOW and RED!)
+    prev_z = (metrics.previous_zone or "").strip().upper()
+    eff_red_threshold = red_pct - hysteresis_pct if prev_z == Zone.RED.value else red_pct
+    eff_yellow_threshold = (
+        yellow_pct - hysteresis_pct if prev_z in (Zone.YELLOW.value, Zone.RED.value) else yellow_pct
+    )
+
+    capacity_red = u is not None and (
+        u >= eff_red_threshold
+        or (projected_pct is not None and projected_pct >= 95.0 and u >= yellow_pct)
+    )
+    capacity_yellow = u is not None and u >= eff_yellow_threshold
+
+    if capacity_red:
         hard_red = True
-        reason_codes.append("COMPACT_CHAIN_LIMIT")
+        reason_codes.append("CAPACITY_RED")
+        if u is not None and u >= critical_pct:
+            reason_codes.append("CRITICAL_MILESTONE")
         reasons.append(
-            f"Consecutive active compacts reached {metrics.compact_count} (>= 2); "
-            "further compaction risks telephone-game drift. Use structured handoff."
+            f"Context utilization reached RED ({u:.1f}% >= {eff_red_threshold:.0f}% threshold"
+            + (f", {remaining_tokens / 1000.0:.1f}K remaining" if remaining_tokens is not None else "")
+            + ")."
         )
-        suggestions.append("Run 'handoff-mem handoff' to rebuild clean state from authoritative files.")
 
-    # 5. Three multi-signal pressure scales
-    fresh_y = metrics.depends_on_dynamic_state and (
-        metrics.state_age_sec >= policy.state_ttl_sec
-        or metrics.authority_changed
-        or metrics.unverified_cross_day_state
-    )
-
-    text_y = u >= policy.u_yellow and (
-        metrics.effective_turns >= policy.n_yellow
-        or u3 >= policy.u_red
-        or metrics.drift_count >= 1
-    )
-    text_r = u >= policy.u_red and (
-        metrics.effective_turns >= policy.n_red
-        or u3 >= 95.0
-        or metrics.drift_count >= 1
-    )
-
+    # Media payload pressure (strictly gated by media_evidence_level: directory-only `potential` NEVER forces RED!)
     payload_y = (
         metrics.b10_mib >= policy.b10_yellow_mib or me >= policy.me_yellow
     ) and metrics.w5_mib >= policy.w5_yellow_mib
     payload_r = (
         (metrics.b10_mib >= policy.b10_red_mib or me >= policy.me_red)
         and metrics.w5_mib >= policy.w5_red_mib
-        and not lossless_trim
+        and (not lossless_trim)
+        and (media_level != MediaEvidenceLevel.POTENTIAL.value)
     )
-
-    if text_r:
-        hard_red = True
-        reason_codes.append("TEXT_RED")
-        reasons.append(
-            f"Text pressure reached RED (context {u:.1f}% >= {policy.u_red:.0f}%, "
-            f"turns {metrics.effective_turns}, projected U3 {u3:.1f}%, drift {metrics.drift_count})."
-        )
 
     if payload_r:
         hard_red = True
         reason_codes.append("PAYLOAD_RED")
         reasons.append(
-            f"Media/wire payload reached RED (Me={me:.2f}, B10={metrics.b10_mib:.1f}MiB, "
-            f"avoidable W5={metrics.w5_mib:.1f}MiB >= {policy.w5_red_mib:.0f}MiB) without lossless trim."
+            f"Verified media wire payload reached RED (Me={me:.2f}, B10={metrics.b10_mib:.1f}MiB, "
+            f"W5={metrics.w5_mib:.1f}MiB >= {policy.w5_red_mib:.0f}MiB, evidence={media_level})."
         )
         suggestions.append(
             "Pack screenshots/frames into a single contact sheet via 'handoff-mem slim' and hand off."
+        )
+
+    if drift.recommended_action == "HANDOFF":
+        hard_red = True
+        reasons.append(
+            f"Local context drift reached HIGH (score={drift.score}, dead_ends={len(drift.dead_end_hits)}, "
+            f"loops={drift.repeated_edit_or_cmd_count}, unverified_compacts={unverified_compacts})."
         )
 
     # 6. RED zone dispatch (Freeze Zone protection -> WAIT_SAFE)
@@ -719,34 +1049,23 @@ def evaluate_session(
             handoff_due=True,
         )
 
-    # 7. Prompt Cache Cold-Window Opportunistic Zero-Loss Handoff
-    # When user stepped away >= cache_ttl (e.g. 5-10 min), cache is naturally cold.
-    # If context already crossed soft threshold u_yellow and not frozen, handoff costs ZERO cache penalty!
-    cold_opportunistic = (
-        cache_state == "cold"
-        and u >= policy.u_yellow
-        and (not metrics.freeze)
-    )
-    if cold_opportunistic:
-        reason_codes.append("COLD_CACHE_OPPORTUNISTIC_HANDOFF")
+    # 7. If token count is known but window limit is UNKNOWN -> honest UNKNOWN unless clear yellow/drift signal
+    window_unknown = (win.used_tokens is not None) and (effective_limit is None) and (u is None)
+    if window_unknown:
+        reason_codes.append("WINDOW_UNKNOWN")
         reasons.append(
-            f"Prompt Cache naturally expired (idle {metrics.idle_sec:.0f}s >= {cache_ttl}s) "
-            f"and context {u:.1f}% >= soft threshold {policy.u_yellow:.0f}%; "
-            "zero cache-break penalty for switching to a fresh window now."
-        )
-        suggestions.append(
-            "Run 'handoff-mem handoff' now for full accuracy at zero marginal cache write cost."
-        )
-        return _finish(
-            Zone.YELLOW,
-            Action.HANDOFF,
-            Phase.WATCH,
-            hint="zero-loss cold cache swap",
-            handoff_due=True,
+            f"Observed {win.used_tokens:,} tokens, but working window for ({caps.name}, {metrics.model_name or 'unknown'}) "
+            "is unverified; configure via `handoff-mem config set context_window_tokens <N>`."
         )
 
-    # 8. YELLOW zone evaluation (Freshness / Payload / Text / Compact==1)
+    # 8. YELLOW zone evaluation (Capacity / Freshness / Payload / Drift RESTORE / Unverified Compacts / API Price / Quality Soft)
     is_yellow = False
+
+    fresh_y = metrics.depends_on_dynamic_state and (
+        metrics.state_age_sec >= policy.state_ttl_sec
+        or metrics.authority_changed
+        or metrics.unverified_cross_day_state
+    )
     if fresh_y:
         is_yellow = True
         reason_codes.append("FRESHNESS_YELLOW")
@@ -760,31 +1079,71 @@ def evaluate_session(
         if metrics.unverified_cross_day_state:
             reasons.append("Cross-day state has not been re-verified.")
 
+    if capacity_yellow and u is not None:
+        is_yellow = True
+        reason_codes.append("CAPACITY_YELLOW")
+        rem_part = f", {remaining_tokens / 1000.0:.1f}K remaining" if remaining_tokens is not None else ""
+        to_red_part = f", ~{max(0, tokens_to_red) / 1000.0:.1f}K to RED" if tokens_to_red is not None else ""
+        reasons.append(
+            f"Context utilization reached YELLOW ({u:.1f}% >= {eff_yellow_threshold:.0f}%{rem_part}{to_red_part})."
+        )
+        suggestions.append("Start organizing locked decisions and next step for a clean handoff.")
+
+    if (
+        metrics.quality_soft_limit_tokens is not None
+        and metrics.quality_soft_limit_tokens > 0
+        and win.used_tokens is not None
+        and win.used_tokens >= metrics.quality_soft_limit_tokens
+    ):
+        is_yellow = True
+        reason_codes.append("QUALITY_SOFT_LIMIT")
+        reasons.append(
+            f"Context tokens ({win.used_tokens:,}) reached user-configured quality soft limit "
+            f"({metrics.quality_soft_limit_tokens:,})."
+        )
+
     if payload_y:
+        if media_level == MediaEvidenceLevel.POTENTIAL.value:
+            reason_codes.append("MEDIA_POTENTIAL_ADVISORY")
+            reasons.append(
+                f"Directory contains potential media files (W5~{metrics.w5_mib:.1f}MiB, evidence=potential); "
+                "advisory only — not forcing handoff unless confirmed inline."
+            )
+        else:
+            is_yellow = True
+            reason_codes.append("PAYLOAD_YELLOW")
+            reasons.append(
+                f"Media wire payload reached YELLOW (Me={me:.2f}, B10={metrics.b10_mib:.1f}MiB, "
+                f"W5={metrics.w5_mib:.1f}MiB, evidence={media_level})."
+            )
+            suggestions.append(
+                "Use 'handoff-mem slim' to pack multi-image contact sheets or externalize verbose logs."
+            )
+
+    if unverified_compacts >= 2:
         is_yellow = True
-        reason_codes.append("PAYLOAD_YELLOW")
+        reason_codes.append("COMPACT_CHAIN_UNVERIFIED")
         reasons.append(
-            f"Avoidable media wire replay reached YELLOW (Me={me:.2f}, "
-            f"B10={metrics.b10_mib:.1f}MiB, W5={metrics.w5_mib:.1f}MiB)."
+            f"{unverified_compacts} consecutive full compaction(s) have not been verified; "
+            "verify locked decisions/dead ends (or publish a structured handoff) instead of chaining /compact."
         )
-        suggestions.append(
-            "Use 'handoff-mem slim' to pack multi-image contact sheets or externalize verbose logs."
+        suggestions.append("Verify key decisions/prohibitions to restore healthy state, or run 'handoff-mem handoff'.")
+    elif unverified_compacts == 1:
+        reason_codes.append("COMPACT_UNVERIFIED")
+        reasons.append(
+            "1 full compaction has not been verified yet; re-check locked decisions and next step."
         )
 
-    if text_y:
+    if billing.status == "crossed":
         is_yellow = True
-        reason_codes.append("TEXT_YELLOW")
-        reasons.append(
-            f"Context pressure reached YELLOW (context {u:.1f}% >= {policy.u_yellow:.0f}%, "
-            f"turns {metrics.effective_turns}, U3 {u3:.1f}%)."
-        )
+        suggestions.append("API long-context price tier crossed; consider a clean handoff if continuing long work.")
 
-    if metrics.compact_count == 1:
+    if drift.recommended_action == "RESTORE":
         is_yellow = True
-        reason_codes.append("COMPACT_PREPARE_HANDOFF")
         reasons.append(
-            "Session already compacted once; avoid a second active compact and prepare structured handoff."
+            f"Moderate local drift detected (score={drift.score}); inject 5-line RESTORE anchor card before switching windows."
         )
+        suggestions.append("Use the 5-line Restore Anchor Card to re-align without opening a new window yet.")
 
     if is_yellow:
         if metrics.freeze:
@@ -798,8 +1157,16 @@ def evaluate_session(
                 wait_safe=True,
             )
 
-        # Payload or freshness issues -> TRIM first (contact sheet / externalize / re-verify)
-        if payload_y:
+        if drift.recommended_action == "RESTORE":
+            return _finish(
+                Zone.YELLOW,
+                Action.RESTORE,
+                Phase.WATCH,
+                hint="inject 5-line restore anchor",
+                restore_card=drift.restore_card,
+            )
+
+        if payload_y and media_level != MediaEvidenceLevel.POTENTIAL.value:
             return _finish(
                 Zone.YELLOW,
                 Action.TRIM,
@@ -816,31 +1183,50 @@ def evaluate_session(
                 hint="refresh live state",
             )
 
-        # Warm Prompt Cache protection: NEVER shatter a hot 90% cache discount in YELLOW!
-        if cache_state == "warm":
-            reason_codes.append("WARM_CACHE_PROTECTED")
-            hit_str = (
-                f" ({metrics.prompt_cache_hit_ratio * 100:.0f}% hit)"
-                if metrics.prompt_cache_hit_ratio is not None
-                else ""
-            )
+        # In YELLOW with explicit API billing & cold/likely-cold cache, mention handoff gently
+        if (
+            billing.billing_mode == "api"
+            and cache_ev.forecast in ("COLD", "LIKELY_COLD")
+            and capacity_yellow
+        ):
+            reason_codes.append("COLD_CACHE_YELLOW_SWAP")
+            idle_desc = f"idle {cache_ev.idle_sec:.0f}s" if cache_ev.idle_sec is not None else "expired"
             reasons.append(
-                f"Prompt Cache is WARM{hit_str} (~{int(cache_remaining)}s remaining in {cache_ttl}s window); "
-                "preserve 90% prefix cache discount instead of breaking prefix with handoff/compact."
+                f"Context is in YELLOW ({u:.1f}%) and cache forecast is {cache_ev.forecast} ({idle_desc}); "
+                "this is a convenient breakpoint for a structured handoff."
             )
-            suggestions.append(
-                "Continue working while cache is warm; pre-extract deterministic facts for next cold pause."
+            suggestions.append("Run 'handoff-mem handoff' if you want a clean slate before the next milestone.")
+            return _finish(
+                Zone.YELLOW,
+                Action.HANDOFF,
+                Phase.WATCH,
+                hint="yellow + cold breakpoint",
+                handoff_due=True,
+            )
+
+        # Protect confirmed WARM / LIKELY_WARM cache in YELLOW using honest evidence-only wording
+        if cache_ev.forecast in ("WARM", "LIKELY_WARM"):
+            reason_codes.append("WARM_CACHE_PROTECTED")
+            if cache_ev.expires_at is not None and cache_ev.remaining_sec is not None:
+                win_note = f" (~{int(cache_ev.remaining_sec)}s until server expires_at)"
+            elif cache_ev.idle_sec is not None and cache_ev.ttl_sec is not None:
+                win_note = f" (idle {int(cache_ev.idle_sec)}s within {cache_ev.ttl_sec}s reference window)"
+            else:
+                win_note = ""
+            reasons.append(
+                f"Cache forecast is {cache_ev.forecast}{win_note}; "
+                "keep working smoothly and prepare handoff notes rather than breaking flow in YELLOW."
             )
             return _finish(
                 Zone.YELLOW,
                 Action.KEEP,
                 Phase.WATCH,
-                hint=f"hold warm cache ~{int(cache_remaining)}s",
+                hint="keep working while yellow",
             )
 
-        # Cache disabled (or no warm prefix to protect): check 8-item Compact Guard
+        # Check 8-item Compact Guard when cache is explicitly OFF
         guard = evaluate_compact_guard(metrics, policy, Zone.YELLOW, caps)
-        if guard.allowed:
+        if guard.allowed and cache_ev.forecast == "OFF":
             reason_codes.append("CONTROLLED_COMPACT_ALLOWED")
             reasons.append(
                 "All 8 Compact Guard checks passed in pure-text YELLOW zone; one controlled /compact is permitted."
@@ -853,7 +1239,6 @@ def evaluate_session(
                 hint="8/8 compact guards passed",
             )
 
-        # Otherwise keep working & prepare handoff draft silently
         if policy.preserve_verbatim_anchors:
             suggestions.append(
                 "Writing role forbids /compact; save verbatim style anchors before switching at paragraph end."
@@ -867,21 +1252,20 @@ def evaluate_session(
             hint="prepare draft silently",
         )
 
-    # 9. Insufficient telemetry -> UNKNOWN (conservative governance, never fake GREEN)
-    if metrics.required_signals_unknown:
-        reason_codes.append("INSUFFICIENT_TELEMETRY")
-        reasons.append("Core telemetry unavailable; treating conservatively without fabricating GREEN.")
+    # 9. Window unknown with no yellow/red triggers -> honest UNKNOWN
+    if window_unknown:
         return _finish(
             Zone.UNKNOWN,
             Action.KEEP,
             Phase.WATCH,
-            hint="telemetry incomplete",
+            hint="window limit unknown",
         )
 
-    # 10. GREEN zone
+    # 10. GREEN zone (NEVER suggest handoff just because cache went cold in GREEN!)
     reason_codes.append("STABLE")
+    ctx_desc = f"{u:.1f}%" if u is not None else "n/a"
     reasons.append(
-        f"Session healthy under '{policy.name}' profile (context {u:.1f}%, Me {me:.2f}, W5 {metrics.w5_mib:.1f}MiB)."
+        f"Session healthy under '{policy.name}' profile (context {ctx_desc}, Me {me:.2f}, W5 {metrics.w5_mib:.1f}MiB)."
     )
     if metrics.media_count >= 10 and me < policy.me_red:
         suggestions.append(

@@ -11,19 +11,20 @@ from handoff_mem.adapters.base import format_hook_command
 def generate_cursor_rule_mdc() -> str:
     """Generate .cursor/rules/handoff-mem.mdc without injecting CLAUDE.md into subdirectories."""
     return """---
-description: Cache-aware session governance, lossless handoff, and state-machine cold memory rules
+description: Honest capacity-aware session governance, state-machine cold memory, and verified handoffs
 globs:
 alwaysApply: true
 ---
 
-# handoff-mem Session Governance
+# handoff-mem Session Governance (v0.3.0)
 
 - Treat the active chat window as temporary working RAM, not long-term memory.
-- Never switch windows on fixed turn counts; evaluate Accuracy (A) x Flow (F) x Media Wire Bytes (W5) x Prompt Cache TTL.
-- Protect warm Prompt Cache windows (5-10 min): avoid breaking prefix discounts in YELLOW zone; prefer zero-loss opportunistic handoff once idle exceeds cache TTL.
-- Never interrupt an active Freeze Zone (mid-refactor / unconfirmed external ops); finish a recoverable checkpoint first.
+- Evaluate real effective window utilization (70% YELLOW / 85% RED / 95% Critical with 5% hysteresis), Freeze Zone protection, measured media payload, and honest cache evidence rather than fixed turn counts.
+- Never interrupt an active Freeze Zone (mid-refactor / unconfirmed external ops); reach a recoverable checkpoint first.
+- For moderate local drift (looping edits or dead-end relapse), apply a compact 5-line `RESTORE` anchor card before switching windows; hand off cleanly if drift escalates.
 - Pack multi-image screenshots into a single contact sheet via `handoff-mem slim` before attaching.
 - Use the 6 `handoff-mem` MCP tools (`session_status`, `memory_search`, `memory_detail`, `memory_record`, `receipt_search`, `handoff_create`) instead of pasting raw logs.
+- Tune presets or silence a session via `handoff-mem config preset <strict|balanced|relaxed|silent>`, `handoff-mem config snooze 2h`, or `handoff-mem config mute on`.
 - Never revive `[DEAD_END / 禁区]` approaches or `superseded` decisions.
 """
 
@@ -78,7 +79,7 @@ def generate_cline_rule_markdown() -> str:
     """Generate Cline / OpenCode rule prompt snippet."""
     return """# handoff-mem Governance Rules (Cline / OpenCode)
 
-1. Check `session_status` before risky long tasks or after idle breaks (> 5 min).
+1. Check `session_status` before risky long tasks or when approaching 70%/85% working window capacity.
 2. Query `memory_search` (L1 index) then `memory_detail` (L2) on demand — never dump full history.
 3. Verify quotes or past commands via `receipt_search` (`@receipt:...`) rather than guessing.
 4. Record decisions and rejected dead ends via `memory_record` (use `supersedes_id` when replacing old decisions).

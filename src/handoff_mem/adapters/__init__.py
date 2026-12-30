@@ -9,6 +9,7 @@ from handoff_mem.adapters.antigravity import (
     default_brain_dir,
     generate_antigravity_hooks_config,
     generate_antigravity_mcp_config,
+    get_conversation,
     scan_antigravity_session,
     scan_latest_antigravity_session,
 )
@@ -31,6 +32,7 @@ from handoff_mem.adapters.claude_code import (
 from handoff_mem.adapters.codex_cli import (
     CODEX_AUTO_COMPACT_TOKEN_LIMIT,
     default_codex_sessions_dir,
+    find_codex_session_by_id,
     generate_codex_config_toml,
     generate_codex_hooks_config,
     scan_codex_session,
@@ -58,6 +60,7 @@ __all__ = [
     "default_brain_dir",
     "default_claude_projects_dir",
     "default_codex_sessions_dir",
+    "find_codex_session_by_id",
     "format_hook_command",
     "generate_antigravity_hooks_config",
     "generate_antigravity_mcp_config",
@@ -70,6 +73,7 @@ __all__ = [
     "generate_cursor_mcp_config",
     "generate_cursor_rule_mdc",
     "generate_opencode_config",
+    "get_conversation",
     "infer_model_context_limit",
     "parse_iso_epoch",
     "scan_antigravity_session",

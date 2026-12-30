@@ -130,7 +130,20 @@ def test_scenario_8_mcp_server_real_stdio_end_to_end(tmp_path: Path) -> None:
         assert "spawn" in ho_schema
         assert "G3" in tools[5]["description"]
 
-        # 4. Call Tool 1: session_status (cold cache opportunistic handoff)
+        # 4. Call Tool 1: session_status (empty args -> honest UNKNOWN; API YELLOW + cold -> HANDOFF)
+        unk_resp = _send_recv_ndjson(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": {"name": "session_status", "arguments": {}},
+            },
+        )
+        unk_data = json.loads(unk_resp["result"]["content"][0]["text"])
+        assert unk_resp["result"]["isError"] is False
+        assert unk_data["zone"] == "UNKNOWN"
+
         st_resp = _send_recv_ndjson(
             proc,
             {
@@ -142,8 +155,9 @@ def test_scenario_8_mcp_server_real_stdio_end_to_end(tmp_path: Path) -> None:
                     "arguments": {
                         "role": "coding",
                         "harness": "claude-code",
-                        "context_pct": 63.0,
-                        "idle_sec": 400.0,
+                        "billing_mode": "api",
+                        "context_pct": 74.0,
+                        "idle_sec": 420.0,
                         "cache_ttl_sec": 300,
                     },
                 },
@@ -153,6 +167,10 @@ def test_scenario_8_mcp_server_real_stdio_end_to_end(tmp_path: Path) -> None:
         assert st_resp["result"]["isError"] is False
         assert st_data["action"] == "HANDOFF"
         assert st_data["cache_state"] == "cold"
+        assert "resolved_policy" in st_data
+        assert "cache_evidence" in st_data
+        assert "compaction" in st_data
+        assert "drift" in st_data
 
         # 5. Call Tool 2: memory_record (record + supersede)
         rec1 = _send_recv_ndjson(
@@ -187,8 +205,8 @@ def test_scenario_8_mcp_server_real_stdio_end_to_end(tmp_path: Path) -> None:
                         "kind": "decision",
                         "scope": "mcp-test",
                         "topic_key": "cache.policy",
-                        "title": "新方案：Prompt Cache 热冷窗治理",
-                        "body": "热窗保护 90% 折扣，冷窗过软阈值顺手零损换窗",
+                        "title": "新方案：真实有效窗口与事件驱动治理",
+                        "body": "按真实工作窗口 70%/85%/95% 与诚实 Cache 证据判定换窗时机，并采用 SQLite 事件去重",
                         "supersedes_id": old_id,
                     },
                 },

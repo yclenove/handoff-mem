@@ -18,7 +18,7 @@ AI 编程 Agent 的本地会话交接与状态机记忆工具。纯 Python 标�
 
 </div>
 
-- **无损换窗**：聊天太长或离开超过缓存时间后，AI 自动生成 ≤150 行的 `CURRENT.md` 热交接卡和 1 行接棒口令；新窗口贴过去就能接着干，旧废话和历史截图全留在旧窗。
+- **诚实水位治理与无损换窗**：按真实 `Harness × Model × Mode` 有效窗口（如 Antigravity Gemini 4 Neon 实测 `512K`、Codex 运行时自报窗口、默认 `70% / 85% / 95%` + 5% 迟滞）与诚实 Cache 证据判定；该换窗时生成 ≤150 行 `CURRENT.md` 热交接卡、1 行接棒口令与可直接执行的 `handoff-mem spawn` 命令。
 - **废方案不复活**：冷记忆用本地 SQLite 四态状态机管理；旧结论被替代后标成 `superseded`，默认检索只捞现行有效决策，并给走不通的路线打上 `[DEAD_END / 禁区]` 标记。
 - **多图瘦身省 95%+ 流量**：`handoff-mem slim` 把十几张截图在本地拼成 1 张带 `#01` 编号的 WebP 接触表，避免无状态 API 每轮工具调用反复重传几十 MB 原图。
 
@@ -52,12 +52,12 @@ AI 编程 Agent 的本地会话交接与状态机记忆工具。纯 Python 标�
 
 操作只有三步：**新开空白窗口 → 粘贴这一行 → 回车**。新窗口里的 AI 会自己读这份交接快照、校验 `sha256` 和代码库现状、按需调 `memory_search` 查冷记忆，然后直接执行唯一的下一步。
 
-### 后台自动提醒哨兵（平时 0 打扰，真该换窗才弹 1 行）
+### 后台自动提醒哨兵（事件驱动，绝不复读刷屏）
 
 装好后不只靠你主动开口，原生 `handoff-mem hook` 哨兵也会在后台静默守望：
 
-- **绿灯与热缓存期 0 打扰**：严格 fail-open（任何正常状态或异常都返回 `{}`、退出码 `0`），绝不卡断对话。
-- **跨红线或进冷窗才温和提醒**：只有真正连续多次压缩、上下文/多图载荷触红，或离开超过缓存冷窗时，才在回复末尾附 1 句温和提示，询问是否调 `handoff_create` 交接；自动跳过子代理与停止钩子死循环，并自带 **15 分钟（900 秒）或 5 轮冷却**（除非区色升级或压缩次数增加），绝不刷屏。
+- **绿灯与持续同级状态 0 打扰**：严格 fail-open（任何正常状态或异常都返回 `{}`、退出码 `0`），绝不卡断对话。
+- **SQLite 事务级状态跃迁去重（告别 15 分钟复读）**：仅在状态跃迁（`GREEN → YELLOW`、`YELLOW → RED`、同周期首次跨 `95%`、确认下一步溢出、新增完整压缩、或本地漂移升级）时提醒一次；哪怕持续停在 `RED` 再聊 100 轮或隔夜也**零复读**，恢复到 `GREEN` 后自动重置状态。随时可用 `handoff-mem config snooze 2h` / `10t` 或 `handoff-mem config mute on|off` 单会话静音。
 - **新窗自动唤醒冷记忆**：`SessionStart` 在新对话启动时自动拉出当前项目冷库里的活跃拍板与 `[DEAD_END / 禁区]` 红线（未初始化的项目静默跳过，不乱建空库）。
 
 ---
@@ -263,11 +263,9 @@ handoff-mem setup
 
 自动安装写入：`~/.agents/skills/handoff-mem/SKILL.md`、`~/.codex/config.toml`（不动原有 `notify` 与 plugins）、`~/.codex/hooks.json`。
 
-1. 合并进 `~/.codex/config.toml`：
+1. 合并进 `~/.codex/config.toml`（保留你自己设置的 `model_auto_compact_token_limit`、`notify` 与 plugins，`handoff-mem` 直接采纳 Codex 日志运行时自报的 `model_context_window`）：
    ```toml
-   # handoff-mem: Codex CLI 272K tier protection & MCP server
-   model_auto_compact_token_limit = 272000
-
+   # handoff-mem: Codex CLI MCP server
    [mcp_servers.handoff_mem]
    command = "handoff-mem-mcp"
    args = []
@@ -457,15 +455,19 @@ handoff-mem receipt --zoom "./session.jsonl:42" --before 3 --after 3
 - **Codex CLI**：直接解析 `token_usage_record` / `last_token_usage` 与 compact 事件计数。
 
 <div align="center">
-<img src="assets/cli_demo.svg" alt="终端演示 handoff-mem status 返回 YELLOW / HANDOFF (zero-loss cold cache swap)，以及 handoff-mem handoff 通过 G1-G5 门禁发布快照并输出 Single-Line Pointer Seed" width="100%" />
+<img src="assets/cli_demo.svg" alt="终端演示 handoff-mem status 评估会话水位，以及 handoff-mem handoff 通过 G1-G5 门禁发布快照并输出 Single-Line Pointer Seed" width="100%" />
 </div>
 
 ```bash
-# 评估四维水位（扫描本机真实日志可加 --auto-scan --harness claude-code|antigravity|codex）
-handoff-mem status --role coding --harness claude-code \
-  --context-pct 62 --turns 34 --idle-sec 420 --b10-mib 36 --w5-mib 18
+# 评估统一 v0.3.0 水位（扫描本机真实日志可加 --auto-scan --harness claude-code|antigravity|codex）
+handoff-mem status --role coding --harness claude-code --model claude-sonnet-4-5 \
+  --context-tokens 296000 --turns 34 --idle-sec 420
 
-# 过 G1–G5 门禁，发布 ≤150 行热交接单并输出 Single-Line Pointer Seed
+# 切换档位或查看每一项生效来源
+handoff-mem config preset balanced   # strict | balanced | relaxed | silent
+handoff-mem config show --explain
+
+# 过 G1–G5 门禁，发布 ≤150 行热交接单并输出 Single-Line Pointer Seed 与 spawn 命令
 handoff-mem handoff --scope default --task-id refactor-1 --role coding --harness claude-code \
   --goal "将会话状态存储迁移到 SQLite WAL" \
   --fact "本地 main 分支 pytest 全绿通过" \
@@ -514,15 +516,17 @@ handoff-mem doctor --test-hook
 
 </details>
 
-#### CLI 13 个子命令
+#### CLI 15 个子命令
 
 | 子命令 | 作用 |
 |---|---|
 | `handoff-mem setup` | 交互式安装向导：探测已装 AI 工具、勾选安装范围与是否开 Hook、自动初始化 `.handoff-mem/` 并跑 `doctor --test-hook`；加 `--yes` / `-y` 非交互一键完成 |
-| `handoff-mem init` | 初始化 `.handoff-mem/` 目录、`config.json`、`hot/` 目录与 SQLite WAL + FTS5 冷库 `memory.sqlite3` |
-| `handoff-mem status` | 联合评估四维策略（`A × F × W5 × Cache TTL`）；`--auto-scan` 读取 Antigravity / Claude Code / Codex 官方精确 Token 与压缩次数（`exact`） |
-| `handoff-mem hook` | 跨 Harness fail-open 自动哨兵与 `SessionStart` 冷记忆唤醒入口（支持 `--harness`、`--event`、`--role`、`--cooldown-sec`、`--no-cooldown`） |
-| `handoff-mem handoff` | 对渲染后的 ≤150 行交接单执行 G1–G5 门禁，发布不可变快照、写 ColdDB 与 `CURRENT.md`，并输出 Pointer Seed（可选 `--spawn`） |
+| `handoff-mem init` | 初始化 `.handoff-mem/` 目录、`config.json`（v2）、`hot/` 目录与 SQLite WAL + FTS5 冷库 `memory.sqlite3` |
+| `handoff-mem status` | 统一 v0.3.0 策略评估（有效窗口、诚实 Cache、7 类压缩、零 LLM 漂移）；`--auto-scan` 读取三大客户端精确 Token；`--verify-compact` 复核压缩恢复健康 |
+| `handoff-mem hook` | 跨 Harness fail-open 事件驱动哨兵与 `SessionStart` 冷记忆唤醒入口（SQLite 事务去重，零复读） |
+| `handoff-mem handoff` | 对渲染后的 ≤150 行交接单执行 G1–G5 门禁，发布不可变快照、写 ColdDB 与 `CURRENT.md`，并输出 Pointer Seed 与现成 `handoff-mem spawn` 命令 |
+| `handoff-mem spawn` | 通过 Antigravity `product.v1.ConversationService` 一键开新窗，支持 `--pin auto|always|never` 置顶继承与回读核验、以及旧窗三档退位（`mark|archive|unpin-only`，永不删除） |
+| `handoff-mem config` | 6 个精简子命令管理 v2 档位（`strict|balanced|relaxed|silent`）、作用域规则与单会话静音：`show [--explain|--check]`、`preset`、`set`、`unset`、`snooze`、`mute` |
 | `handoff-mem record` | 向 `ledger_items` 写入 `decision`、`dead_end`、`preference`、`fact` 或 `handoff`（支持 `--supersedes <ID>` 原子替代） |
 | `handoff-mem search` | L1 检索 `ledger_items`（默认硬过滤 `status = 'active'` + `0.5^(age/H)` 衰减；加 `--include-history` 可追溯历史） |
 | `handoff-mem detail` | 按 ID 展开 L2 详情（`body`、`receipt_refs`、`metadata`、`supersedes_id`/`superseded_by`，加 `--lineage` 查完整替代链） |
@@ -538,12 +542,12 @@ handoff-mem doctor --test-hook
 
 | MCP 工具名 | 层级 | 入参与返回契约 |
 |---|---|---|
-| `session_status` | 四维哨兵 | 接收遥测参数（`role`、`harness`、`context_pct`、`effective_turns`、`w5_mib`、`idle_sec` 等）→ 返回 `zone`、`action`、`phase`、`cache_state`、`cache_remaining_sec`、`media_equiv`、`effective_context_pct`、`reasons`、`compact_guard`、`status_line` |
+| `session_status` | 统一哨兵 | 接收遥测参数（`role`、`harness`、`model_name`、`context_tokens`、`scan_path` 等）→ 返回 `zone`（空参诚实返回 `UNKNOWN`）、`action`（`KEEP`/`TRIM`/`RESTORE`/`COMPACT`/`HANDOFF`）、`resolved_policy`、`window_source`、`remaining_tokens`、`tokens_to_red`、`cache_evidence`、`compaction`、`drift`、`notification_state`、`reason_codes`、`compact_guard`、`status_line` |
 | `memory_search` | L1 索引 | 查询 `ledger_items`（`query`、`scope`、`kinds`、`topic_key`、`include_history=false`、`limit=10`）；默认硬过滤 `status = 'active'` 且未过期、无后继 |
 | `memory_detail` | L2 展开 | 按 `id` / `ids[]` 展开完整 `body`、`receipt_refs`、`metadata`、`supersedes_id`/`superseded_by` 及可选 `include_lineage=true` 替代链 |
 | `memory_record` | 状态写入 | 写入 `decision`、`dead_end`、`preference`、`fact` 或 `handoff`；传入 `supersedes_id` 在单事务内原子替代旧有效记录 |
 | `receipt_search` | 原文凭证 | 零 LLM 实时扫描本地 JSONL `paths[]`，返回按预算裁剪的 `@receipt:<harness>:<session>:L<line>` 引文 |
-| `handoff_create` | 门禁交接 | 校验 G1–G5 门禁，发布不可变快照、写入 `handoff_records`/`handoff_heads` 与 `CURRENT.md`，并返回 10 秒偏好确认卡与 Single-Line Pointer Seed |
+| `handoff_create` | 门禁交接 | 校验 G1–G5 门禁，发布不可变快照、写入 `handoff_records`/`handoff_heads` 与 `CURRENT.md`，并返回 10 秒偏好确认卡、Single-Line Pointer Seed 与可直接执行的 `spawn_command` |
 
 ---
 
@@ -580,56 +584,58 @@ handoff-mem doctor --test-hook
 
 ## 架构与角色 Profile
 
-引擎不再按“固定轮次”一刀切，而是联合评估 **准确度（`A`）× 心流保护（`F`）× 未来 5 步可避免载荷（`W5`）× Prompt Cache 热冷窗（`C`）**，并把区色（`Zone`）、动作（`Action`）和生命周期阶段（`Phase`）拆开输出。
+`handoff-mem v0.3.0` 不再按“固定轮次”一刀切，而是联合评估 **真实有效工作窗口（`Harness × Model × Mode` — 默认 `70% / 85% / 95%` + 5% 迟滞）× 心流 Freeze Zone（`F`）× 分级媒体证据（`W5`：`measured` / `estimated` / `potential`）× 诚实 Cache 证据 × 7 类可恢复压缩状态 × 零 LLM 本地漂移**，把区色（`Zone`）、动作（`Action`：`KEEP` / `TRIM` / `RESTORE` / `COMPACT` / `HANDOFF`）和阶段（`Phase`）拆开输出。
 
-> **缓存估算口径说明**：缓存冷热状态由客户端空闲时长与角色配置阈值（内置 `0 / 300 / 360` 秒，可按需覆盖）在本地估算，用于辅助判断换窗时机，不代表供应商侧一定命中缓存，也不保证固定折扣或绝对零成本换窗。
+> **诚实窗口与缓存口径说明**：有效窗口 `W = min_known(C, A, B)` 严格标定 5 级来源（`manual > runtime > host_config > preset > unknown`），未确认型号诚实报 `UNKNOWN` 不盲猜 1M。`idle_sec` 严格锚定上一条已完成的模型响应时间（绝不吃 `USER_INPUT` 或目录 `mtime`）；仅当服务端显式返回 `expires_at` 时输出硬 `WARM`/`COLD` 与精确剩余秒数，参考 TTL 仅输出 `LIKELY_WARM`/`LIKELY_COLD`，隐式缓存宿主诚实报 `UNKNOWN`。
 
 <details>
-<summary><strong>展开查看系统架构全景图与四维决策树（SVG + Mermaid）</strong></summary>
+<summary><strong>展开查看系统架构全景图与 v0.3.0 决策树（SVG + Mermaid）</strong></summary>
 
 <div align="center">
-<img src="assets/architecture_4d.svg" alt="handoff-mem 四维决策引擎、热温冷三层防失真记忆、6 大 Harness 与 6 工具 MCP 架构图" width="100%" />
+<img src="assets/architecture_4d.svg" alt="handoff-mem 治理引擎、热温冷三层防失真记忆、6 大 Harness 与 6 工具 MCP 架构图" width="100%" />
 </div>
 
 ```mermaid
 flowchart TD
-    S["会话评估 (status / session_status)"] --> Q1{"当前角色为 critic (独立盲审)?"}
+    S["会话评估 (CLI status / Hook / MCP session_status)"] --> Q1{"当前角色为 critic (独立盲审)?"}
     Q1 -- "已污染" --> CCONT["Zone=RED · Phase=HANDOFF_DUE · Action=HANDOFF"]
     Q1 -- "已封存" --> CSEAL["Zone=GREEN · Phase=CLOSE · Action=HANDOFF"]
-    Q1 -- "干净审核" --> Q2{"确认版本/状态污染且无法隔离 (fresh_r)?"}
+    Q1 -- "干净审核" --> Q2{"确认版本/状态污染且无法隔离?"}
     Q2 -- "是且 Freeze 锁住" --> WAIT["Zone=RED · Phase=WAIT_SAFE · Action=KEEP (完成当前原子留检查点)"]
     Q2 -- "是且未锁" --> RED["Zone=RED · Phase=HANDOFF_DUE · Action=HANDOFF"]
     Q2 -- "否" --> Q3{"存在未解决的关键事实冲突?"}
     Q3 -- "是" --> BLOCK["Zone=BLOCKED · Phase=BLOCKED · Action=KEEP"]
-    Q3 -- "否" --> Q4{"硬容量触顶 (U>=100% / 下步超限) 或硬红线 (text_r / payload_r / compact>=2)?"}
-    Q4 -- "是且 Freeze 锁住" --> WAIT
-    Q4 -- "是且未锁" --> RED
-    Q4 -- "否" --> Q5{"缓存冷窗顺手换 (cache=cold 且 U>=u_y 且未锁)?"}
-    Q5 -- "是" --> COLD["Zone=YELLOW · Phase=WATCH · Action=HANDOFF (COLD_CACHE_OPPORTUNISTIC)"]
-    Q5 -- "否" --> Q6{"黄区软压力 (fresh_y / payload_y / text_y / compact==1)?"}
-    Q6 -- "否且遥测不完整" --> UNK["Zone=UNKNOWN · Phase=WATCH · Action=KEEP (严禁有损 /compact)"]
+    Q3 -- "否" --> Q4{"缺少遥测或刚压缩 COMPACT_PENDING?"}
+    Q4 -- "是" --> UNK["Zone=UNKNOWN · Phase=WATCH · Action=KEEP (诚实未知)"]
+    Q4 -- "否" --> Q5{"容量触红 (>=85%) / NEXT_STEP_OVERFLOW / 实测媒体触红 / 重度漂移 (>=65)?"}
+    Q5 -- "是且 Freeze 锁住" --> WAIT
+    Q5 -- "是且未锁" --> RED
+    Q5 -- "否" --> Q6{"进入黄区 (容量>=70% / 中度漂移 35-64 / 连续未复核压缩>=2 / 新鲜度 / API 加价线)?"}
+    Q6 -- "否且窗口未知" --> UNK
     Q6 -- "否且健康" --> GREEN["Zone=GREEN · Phase=WORKING · Action=KEEP"]
     Q6 -- "是且 Freeze 锁住" --> YHOLD["Zone=YELLOW · Phase=WATCH · Action=KEEP"]
-    Q6 -- "是且载荷/新鲜度黄区 (payload_y / fresh_y)" --> TRIM["Zone=YELLOW · Phase=WATCH · Action=TRIM"]
-    Q6 -- "是且缓存热窗 (<TTL)" --> YHOLD
-    Q6 -- "是且通过 8 项 Compact 门禁" --> CMP["Zone=YELLOW · Phase=WATCH · Action=COMPACT (最多 1 次且需可观测)"]
-    Q6 -- "是且未通过门禁" --> YHOLD
+    Q6 -- "是且中度漂移 (35-64)" --> REST["Zone=YELLOW · Phase=WATCH · Action=RESTORE (5行锚点卡原地拉回)"]
+    Q6 -- "是且实测媒体/新鲜度黄区" --> TRIM["Zone=YELLOW · Phase=WATCH · Action=TRIM"]
+    Q6 -- "是且 API 计费 + 缓存已冷" --> CHAND["Zone=YELLOW · Phase=WATCH · Action=HANDOFF (COLD_CACHE_YELLOW_SWAP)"]
+    Q6 -- "是且缓存关闭 + 8项 Compact 门禁全过" --> CMP["Zone=YELLOW · Phase=WATCH · Action=COMPACT (仅可观测宿主)"]
+    Q6 -- "是 (平稳继续)" --> YHOLD
 ```
 
 </details>
 
-### 6 类角色 Profile 矩阵
+### 角色 Profile 与会话级 `role=auto` 隔离
 
-以下阈值为 `src/handoff_mem/policy.py` 内置默认值，通过多信号规则联合评估（除硬容量与独立性红线外，单项超标不单独强制换窗）：
+容量主线统一由 `config.json v2` 档位控制（`strict` 60/75/90%、默认 **`balanced` 70/85/95%**、`relaxed` 80/90/97%、`silent`，统一 **5% 迟滞**）。`role=auto` 按 6 级优先级解析（`调用参数 > 会话覆盖 > 交接快照 > 宿主 Profile > 工作区/全局默认 > unresolved`），彻底解决同工作区多会话互相覆盖：
 
-| 角色 Profile | 优先级 | 轮次 `N`（黄/红） | 上下文 `U`（黄/红） | 未来 5 步 `W5`（黄/红） | 状态 TTL | 内置缓存 TTL | `/compact` 策略 | 专属护栏 |
-|---|---|---:|---:|---:|---:|---:|---|---|
-| `orchestrator`（总控） | `A > F > C` | 24 / 50 | 45% / 68% | 4 / 16 MiB | 8 小时 | 360 秒（保护热窗） | 8 门禁受控（最多 1 次） | 保拍板与职责归属，外置原始执行日志 |
-| `coding`（重代码） | `F > A > C` | 32 / 75 | 58% / 78% | 8 / 32 MiB | 4 小时 | 300 秒（保护热窗） | 8 门禁受控（最多 1 次） | 保护重构 Freeze Zone；配置 `code_search_disable_rerank=True` |
-| `visual`（视觉/多模态） | `C > A > F` | 6 / 18 | 32% / 58% | 8 / 32 MiB | 2 小时 | 300 秒（保护热窗） | **严格禁止** | 以 `W5` 与 `Me` 为主控指标，配合 `slim` 接触表 |
-| `writing`（文学/课程） | `F > A > C` | 45 / 100 | 62% / 82% | 2 / 8 MiB | 24 小时 | 300 秒（保护热窗） | **严格禁止** | 保留逐字批准/否决的风格原文锚点 |
-| `ops`（线上运维） | `A > F > C` | 10 / 25 | 35% / 55% | 4 / 16 MiB | **60 秒** | 300 秒（`protect_warm_cache=False`） | **严格禁止** | 60 秒动态状态 TTL；`UNKNOWN` 操作严禁自动重试 |
-| `critic`（独立盲审） | `A > C > F` | 1 / 2 | 35% / 60% | 4 / 16 MiB | 30 分钟 | **0 秒（禁用）** | **严格禁止** | 0 历史隔离（`isolate_context=True`），审结即退役 |
+| 角色 Profile | 优先级 | 默认容量线（黄/红/95%） | 未来 5 步 `W5`（黄/红） | 状态 TTL | `/compact` 策略 | 专属护栏 |
+|---|---|---:|---:|---:|---|---|
+| `orchestrator`（总控） | `A > F > C` | 70% / 85% / 95% | 4 / 16 MiB | 8 小时 | 8 门禁受控（`unverified_compacts == 0`） | 保拍板与职责归属，外置原始执行日志 |
+| `coding`（重代码） | `F > A > C` | 70% / 85% / 95% | 8 / 32 MiB | 4 小时 | 8 门禁受控（`unverified_compacts == 0`） | 保护重构 Freeze Zone；配置 `code_search_disable_rerank=True` |
+| `visual`（视觉/多模态） | `C > A > F` | 70% / 85% / 95% | 8 / 32 MiB | 2 小时 | **严格禁止** | 仅实测 `W5`/`Me` 触发红线，纯目录 `potential` 文件只提示不强制换窗 |
+| `writing`（文学/课程） | `F > A > C` | 70% / 85% / 95% | 2 / 8 MiB | 24 小时 | **严格禁止** | 保留逐字批准/否决的风格原文锚点 |
+| `ops`（线上运维） | `A > F > C` | 70% / 85% / 95% | 4 / 16 MiB | **60 秒** | **严格禁止** | 60 秒动态状态 TTL；`UNKNOWN` 操作严禁自动重试 |
+| `critic`（独立盲审） | `A > C > F` | 70% / 85% / 95% | 4 / 16 MiB | 30 分钟 | **严格禁止** | 0 历史隔离（`isolate_context=True`），审结即退役 |
+| `unresolved`（未绑定默认） | `A > F > C` | 70% / 85% / 95% | 8 / 32 MiB | 4 小时 | **严格禁止** | 多会话共享工作区未绑定角色时的保守兜底策略 |
 
 ### 与同类开源项目的设计取舍
 
@@ -644,7 +650,7 @@ flowchart TD
 | **运行形态** | 纯 Python 3.9+ 标准库核心（`dependencies = []`，要求 Python 内置 SQLite 支持 FTS5）；可选 `Pillow` 支持 `slim`；无需单独运行后台守护进程 |
 | **冷库状态机** | `ledger_items` 使用 `active` / `superseded` / `retracted` / `expired` 四态与单后继唯一索引（`ux_ledger_one_successor`）；旧记录留在 `ledger_fts` 供 `--include-history` 审计，默认查询硬过滤 `status = 'active'` 并叠加 `0.5^(age_days / H)` 指数半衰期衰减 |
 | **原文凭证** | `receipts.py` 零 LLM 实时扫描本地 Antigravity / Claude Code / Codex CLI 及通用 JSONL 日志，输出 `@receipt:<harness>:<session>:L<line>` 坐标 |
-| **四维策略引擎** | 按 6 类角色 Profile 联合评估准确度（`A`）、心流（`F`）、可避免载荷（`W5`）与空闲热冷窗（`0 / 300 / 360` 秒） |
+| **策略治理引擎** | 联合评估 `(Harness × Model × Mode)` 有效窗口（`70%/85%/95%` + 5% 迟滞）、Freeze Zone、分级媒体证据、诚实 Cache、7 类可恢复压缩与零 LLM 本地漂移（`RESTORE`/`HANDOFF`） |
 | **多模态瘦身（`slim`）** | 内置零素材 `--simulate` 四模态估算器，以及将多张本地截图缩放拼为单张视觉可辨的有损 WebP Q80 / JPEG 接触表（默认只印匿名编号 `#01` 防泄露原文件名） |
 | **MCP 契约** | 遵循 MCP `2024-11-05`（二进制 stdio 同时支持 NDJSON 与 `Content-Length` 分帧），收敛为 6 个正交工具 |
 

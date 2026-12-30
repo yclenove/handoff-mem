@@ -240,7 +240,7 @@ def test_cli_install_human_output_and_bundled_skill_parity(tmp_path: Path, capsy
     out = capsys.readouterr().out
     assert "Zero-Intrusion Mode" in out
     assert "PreCompact" in out
-    assert "model_auto_compact_token_limit = 272000" in out
+    assert "[mcp_servers.handoff_mem]" in out
     assert "alwaysApply: true" in out
     assert "opencode.json" in out
     assert "handoff-mem-mcp" in out

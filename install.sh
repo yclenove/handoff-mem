@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Zero-friction one-line installer for handoff-mem (v0.2.0) — macOS & Linux.
+# Zero-friction one-line installer for handoff-mem (v0.3.0) — macOS & Linux.
 #
 # Human interactive (remote one-liner):
 #   curl -fsSL https://raw.githubusercontent.com/yclenove/handoff-mem/main/install.sh | bash
@@ -37,7 +37,7 @@ SKIP_INSTALL="0"
 
 usage() {
   cat <<'EOF'
-handoff-mem v0.2.0 installer (macOS / Linux)
+handoff-mem v0.3.0 installer (macOS / Linux)
 
 Usage:
   curl -fsSL https://raw.githubusercontent.com/yclenove/handoff-mem/main/install.sh | bash

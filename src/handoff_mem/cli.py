@@ -1,11 +1,14 @@
-"""Command-line interface for handoff-mem."""
+"""Command-line interface for handoff-mem (v0.3.0)."""
 
 from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
+import os
 import platform
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -14,6 +17,7 @@ from typing import Any, Dict, List, Optional, Sequence
 from handoff_mem import __version__
 from handoff_mem.adapters import (
     build_clipboard_takeover,
+    create_pinned_handoff_conversation,
     default_brain_dir,
     default_claude_projects_dir,
     default_codex_sessions_dir,
@@ -25,10 +29,21 @@ from handoff_mem.adapters import (
     scan_latest_codex_session,
 )
 from handoff_mem.cold_db import ColdDB
+from handoff_mem.config import (
+    CONFIG_PRESETS,
+    ConfigError,
+    parse_config_value,
+    resolve_effective_policy,
+    unset_config_key,
+    update_config_key,
+    update_config_preset,
+    validate_configs,
+)
 from handoff_mem.handoff import (
     HandoffGateError,
     HandoffInput,
     publish_handoff,
+    render_pointer_seed,
     validate_handoff_markdown_file,
 )
 from handoff_mem.hooks import (
@@ -38,6 +53,7 @@ from handoff_mem.hooks import (
     run_hook_self_test,
 )
 from handoff_mem.installer import (
+    init_workspace_cold_vault,
     inspect_harness_installations,
     install_harnesses,
     load_bundled_skill_text,
@@ -50,9 +66,18 @@ from handoff_mem.mcp_server import (
     resolve_default_paths,
 )
 from handoff_mem.media_diet import MissingOptionalDependencyError, pack_contact_sheet, simulate_w5
-from handoff_mem.models import SessionMetrics
-from handoff_mem.policy import HARNESS_PRESETS, ROLE_POLICIES, evaluate_session
+from handoff_mem.notifications import NotificationStore, resolve_notification_db_path
+from handoff_mem.policy import HARNESS_PRESETS, ROLE_POLICIES
 from handoff_mem.receipts import search_receipts, zoom_receipt
+from handoff_mem.runtime import build_spawn_command, evaluate_runtime_session
+
+_SNAP_TITLE_RE = re.compile(r"^#\s+Handoff:\s*(.+)$", re.MULTILINE)
+_SNAP_FIELD_RE = {
+    "task_id": re.compile(r"^task_id:\s*(.+)$", re.MULTILINE),
+    "role": re.compile(r"^role:\s*(.+)$", re.MULTILINE),
+    "source_session": re.compile(r"^source_session:\s*(.+)$", re.MULTILINE),
+    "next_step": re.compile(r"^-\s*Action:\s*(.+)$", re.MULTILINE),
+}
 
 
 def _print_json(data: Any) -> None:
@@ -92,169 +117,214 @@ def _load_bundled_skill_text() -> Optional[str]:
     return load_bundled_skill_text()
 
 
+def _resolve_current_session_id(session_arg: Optional[str], *, strict: bool = False) -> str:
+    raw = (session_arg or "").strip()
+    if not raw or raw.lower() == "current":
+        env_sid = (
+            os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+            or os.environ.get("HANDOFF_MEM_SESSION_ID", "").strip()
+        )
+        if env_sid:
+            return env_sid
+        if strict:
+            raise ConfigError(
+                "Cannot resolve 'current' session ID from environment "
+                "(neither ANTIGRAVITY_CONVERSATION_ID nor HANDOFF_MEM_SESSION_ID is set). "
+                "Pass --session <id> explicitly or export HANDOFF_MEM_SESSION_ID."
+            )
+        return ""
+    return raw
+
+
 def _cmd_init(args: argparse.Namespace) -> int:
     ws_arg = _get_workspace(args) or "."
-    ws = Path(ws_arg).expanduser().resolve()
-    state_dir = ws / ".handoff-mem"
-    db_arg = _get_db(args)
-    db_path = Path(db_arg).expanduser() if db_arg else state_dir / "memory.sqlite3"
-    hot_dir = state_dir / "hot"
-    hot_dir.mkdir(parents=True, exist_ok=True)
-
-    with ColdDB(db_path) as db:
-        report = db.verify_integrity()
-
-    cfg_path = state_dir / "config.json"
-    if not cfg_path.exists() or args.force:
-        _write_utf8_lf(
-            cfg_path,
-            json.dumps(
-                {
-                    "version": __version__,
-                    "default_role": args.role,
-                    "default_harness": args.harness,
-                    "db_path": str(db_path),
-                    "hot_dir": str(hot_dir),
-                    "cache_ttl_sec": 300,
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-            + "\n",
-        )
-
-    out = {
-        "initialized": True,
-        "state_dir": str(state_dir),
-        "db_path": str(db_path),
-        "hot_dir": str(hot_dir),
-        "integrity_ok": report.ok,
-    }
+    out = init_workspace_cold_vault(
+        ws_arg,
+        db_path=_get_db(args),
+        role=args.role,
+        harness=args.harness,
+        force=args.force,
+    )
     if args.json:
         _print_json(out)
     else:
-        print(f"Initialized handoff-mem in {state_dir}")
-        print(f"Cold vault: {db_path} (integrity={'OK' if report.ok else 'FAIL'})")
-        print(f"Hot handoffs: {hot_dir}")
-    return 0 if report.ok else 1
+        print(f"Initialized handoff-mem in {out['state_dir']}")
+        print(f"Cold vault: {out['db_path']} (integrity={'OK' if out['integrity_ok'] else 'FAIL'})")
+        print(f"Hot handoffs: {out['hot_dir']}")
+    return 0 if out["integrity_ok"] else 1
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
+    ws_arg = _get_workspace(args)
+    home_arg = getattr(args, "home_dir", None)
     scan_result = None
     scan_limit = args.context_limit
+    eff_harness_hint = args.harness or "antigravity"
+
     if args.scan_path:
-        h = args.harness
-        if h == "antigravity":
-            scan_result = scan_antigravity_session(args.scan_path, context_limit=scan_limit)
-        elif h == "claude-code":
+        h = eff_harness_hint.strip().lower()
+        if h in ("claude-code", "claude"):
             scan_result = scan_claude_session(args.scan_path, context_limit=scan_limit)
-        elif h == "codex":
+        elif h in ("codex", "codex-cli"):
             scan_result = scan_codex_session(args.scan_path, context_limit=scan_limit)
         else:
             scan_result = scan_antigravity_session(args.scan_path, context_limit=scan_limit)
     elif args.auto_scan:
-        if args.harness == "antigravity":
-            scan_result = scan_latest_antigravity_session(context_limit=scan_limit)
-        elif args.harness == "claude-code":
+        h = eff_harness_hint.strip().lower()
+        if h in ("claude-code", "claude"):
             scan_result = scan_latest_claude_session(context_limit=scan_limit)
-        elif args.harness == "codex":
+        elif h in ("codex", "codex-cli"):
             scan_result = scan_latest_codex_session(context_limit=scan_limit)
+        else:
+            scan_result = scan_latest_antigravity_session(context_limit=scan_limit)
 
-    if scan_result is not None:
-        metrics = scan_result.to_metrics(
-            role=args.role,
-            freeze=args.freeze,
-            compact_count=args.compact_count,
-            drift_count=args.drift_count,
-            cache_ttl_sec=args.cache_ttl,
+    # Optional --verify-compact: persist verification ONLY when an actual compact_id exists (S2-3)
+    if getattr(args, "verify_compact", False):
+        cp_id = (
+            (getattr(args, "compact_id", None) or "").strip()
+            or (scan_result.last_compact_id if scan_result is not None else "")
         )
-        # Preserve EVERY explicit CLI governance signal when --auto-scan / --scan-path is used!
-        if args.context_limit is not None:
-            metrics.context_limit = args.context_limit
-        if args.context_tokens is not None:
-            metrics.context_tokens = args.context_tokens
-        if args.context_pct is not None:
-            metrics.context_pct = args.context_pct
-        elif args.context_tokens is not None:
-            eff_limit = max(1, int(metrics.context_limit or 200_000))
-            metrics.context_pct = min(100.0, round((float(args.context_tokens) / float(eff_limit)) * 100.0, 2))
-        if args.turns is not None:
-            metrics.effective_turns = args.turns
-        if args.idle_sec is not None:
-            metrics.idle_sec = args.idle_sec
-        if args.w5_mib is not None:
-            metrics.w5_mib = args.w5_mib
-        if args.b10_mib is not None:
-            metrics.b10_mib = args.b10_mib
-        if args.media_count is not None:
-            metrics.media_count = args.media_count
-        if args.media_equiv is not None:
-            metrics.media_equiv = args.media_equiv
-        if args.freeze_reason is not None:
-            metrics.freeze_reason = args.freeze_reason
-        if args.cache_hit_ratio is not None:
-            metrics.prompt_cache_hit_ratio = args.cache_hit_ratio
-        if args.dynamic_state:
-            metrics.depends_on_dynamic_state = True
-        if args.state_age_sec:
-            metrics.state_age_sec = args.state_age_sec
-        if args.authority_changed:
-            metrics.authority_changed = True
-        if args.fact_conflict:
-            metrics.critical_fact_conflict = True
-        if args.version_pollution:
-            metrics.confirmed_version_pollution = True
-        if args.file_ref:
-            metrics.file_ref_verified = True
-        if args.facts_externalized:
-            metrics.facts_externalized = True
-        if args.params_externalized:
-            metrics.params_externalized = True
-        if args.checkpoint_ready:
-            metrics.checkpoint_ready = True
-        if args.unconfirmed_ops:
-            metrics.unconfirmed_external_ops = True
-        if args.review_contaminated:
-            metrics.review_contaminated = True
-        if args.next_step_exceeds_capacity:
-            metrics.next_step_exceeds_capacity = True
-        if args.unknown_telemetry:
-            metrics.required_signals_unknown = True
-    else:
-        metrics = SessionMetrics(
-            role=args.role,
+        if not cp_id:
+            err_msg = (
+                "Cannot run --verify-compact without a real compaction event ID: "
+                "provide --scan-path / --auto-scan pointing to a compacted session or pass --compact-id <id>."
+            )
+            if args.json:
+                _print_json({"error": err_msg})
+            else:
+                print(f"Error: {err_msg}", file=sys.stderr)
+            return 1
+        sid = (
+            args.session_id
+            or (scan_result.session_id if scan_result is not None else "")
+            or _resolve_current_session_id("current")
+        )
+        if not sid:
+            err_msg = "Cannot persist --verify-compact without a session ID; pass --session-id <id> or --scan-path."
+            if args.json:
+                _print_json({"error": err_msg})
+            else:
+                print(f"Error: {err_msg}", file=sys.stderr)
+            return 1
+        ws_path = Path(ws_arg).expanduser().resolve() if ws_arg else Path.cwd().resolve()
+        db_p = resolve_notification_db_path(ws_path, home_dir=home_arg, explicit_db=_get_db(args))
+        NotificationStore(db_p).mark_compaction_verified(
+            workspace=ws_path,
+            harness=(scan_result.harness if scan_result is not None else eff_harness_hint),
+            session_id=sid,
+            compact_id=cp_id,
+        )
+
+    call_overrides: Dict[str, Any] = {}
+    if args.role is not None:
+        call_overrides["role"] = args.role
+    if args.billing_mode is not None:
+        call_overrides["billing_mode"] = args.billing_mode
+    if args.preset is not None:
+        call_overrides["preset"] = args.preset
+
+    metric_overrides: Dict[str, Any] = {}
+    if args.context_limit is not None:
+        metric_overrides["manual_context_limit"] = args.context_limit
+        metric_overrides["context_limit"] = args.context_limit
+    if args.context_tokens is not None:
+        metric_overrides["context_tokens"] = args.context_tokens
+    if args.context_pct is not None:
+        metric_overrides["context_pct"] = args.context_pct
+    if args.turns is not None:
+        metric_overrides["effective_turns"] = args.turns
+    if args.idle_sec is not None:
+        metric_overrides["idle_sec"] = args.idle_sec
+    if args.cache_ttl is not None:
+        metric_overrides["cache_ttl_sec"] = args.cache_ttl
+    if args.cache_ttl_policy is not None:
+        metric_overrides["cache_ttl_policy"] = args.cache_ttl_policy
+    if args.w5_mib is not None:
+        metric_overrides["w5_mib"] = args.w5_mib
+    if args.b10_mib is not None:
+        metric_overrides["b10_mib"] = args.b10_mib
+    if args.media_count is not None:
+        metric_overrides["media_count"] = args.media_count
+    if args.media_equiv is not None:
+        metric_overrides["media_equiv"] = args.media_equiv
+    if args.media_evidence_level is not None:
+        metric_overrides["media_evidence_level"] = args.media_evidence_level
+    if args.drift_count is not None and args.drift_count > 0:
+        metric_overrides["drift_count"] = args.drift_count
+    if args.compact_count is not None and args.compact_count > 0:
+        metric_overrides["compact_count"] = args.compact_count
+        metric_overrides["full_compact_count"] = args.compact_count
+    if args.freeze:
+        metric_overrides["freeze"] = True
+    if args.freeze_reason is not None:
+        metric_overrides["freeze_reason"] = args.freeze_reason
+    if args.cache_hit_ratio is not None:
+        metric_overrides["prompt_cache_hit_ratio"] = args.cache_hit_ratio
+    if args.dynamic_state:
+        metric_overrides["depends_on_dynamic_state"] = True
+    if args.state_age_sec:
+        metric_overrides["state_age_sec"] = args.state_age_sec
+    if args.authority_changed:
+        metric_overrides["authority_changed"] = True
+    if args.fact_conflict:
+        metric_overrides["critical_fact_conflict"] = True
+    if args.version_pollution:
+        metric_overrides["confirmed_version_pollution"] = True
+    if args.file_ref:
+        metric_overrides["file_ref_verified"] = True
+    if args.facts_externalized:
+        metric_overrides["facts_externalized"] = True
+    if args.params_externalized:
+        metric_overrides["params_externalized"] = True
+    if args.checkpoint_ready:
+        metric_overrides["checkpoint_ready"] = True
+    if args.unconfirmed_ops:
+        metric_overrides["unconfirmed_external_ops"] = True
+    if args.review_contaminated:
+        metric_overrides["review_contaminated"] = True
+    if args.next_step_exceeds_capacity:
+        metric_overrides["next_step_exceeds_capacity"] = True
+    if args.unknown_telemetry:
+        metric_overrides["required_signals_unknown"] = True
+    if args.next_step_delta is not None:
+        metric_overrides["next_step_delta_tokens"] = args.next_step_delta
+    if args.measured_base_overhead is not None:
+        metric_overrides["measured_base_overhead_tokens"] = args.measured_base_overhead
+    if args.compact_verified or args.verify_compact:
+        metric_overrides["compact_verified"] = True
+    if args.token_semantics is not None:
+        metric_overrides["token_semantics"] = args.token_semantics
+    if args.last_input_tokens is not None:
+        metric_overrides["last_input_tokens"] = args.last_input_tokens
+    if args.last_cache_read_tokens is not None:
+        metric_overrides["last_cache_read_tokens"] = args.last_cache_read_tokens
+    if args.repeated_steps is not None:
+        metric_overrides["repeated_edit_or_cmd_count"] = args.repeated_steps
+    if args.api_price_tier_tokens is not None:
+        metric_overrides["api_price_tier_tokens"] = args.api_price_tier_tokens
+
+    try:
+        decision, _, _ = evaluate_runtime_session(
+            scan=scan_result,
+            workspace=ws_arg,
+            home_dir=home_arg,
+            db_path=_get_db(args),
             harness=args.harness,
-            effective_turns=args.turns or 0,
-            context_pct=args.context_pct or 0.0,
-            context_tokens=args.context_tokens,
-            context_limit=args.context_limit,
-            b10_mib=args.b10_mib if args.b10_mib is not None else 0.0,
-            media_count=args.media_count if args.media_count is not None else 0,
-            media_equiv=args.media_equiv,
-            w5_mib=args.w5_mib or 0.0,
-            drift_count=args.drift_count,
-            compact_count=args.compact_count,
-            freeze=args.freeze,
-            freeze_reason=args.freeze_reason,
-            idle_sec=args.idle_sec or 0.0,
-            cache_ttl_sec=args.cache_ttl,
-            prompt_cache_hit_ratio=args.cache_hit_ratio,
-            depends_on_dynamic_state=args.dynamic_state,
-            state_age_sec=args.state_age_sec,
-            authority_changed=args.authority_changed,
-            critical_fact_conflict=args.fact_conflict,
-            confirmed_version_pollution=args.version_pollution,
-            file_ref_verified=True if args.file_ref else None,
-            facts_externalized=args.facts_externalized,
-            params_externalized=args.params_externalized,
-            checkpoint_ready=args.checkpoint_ready,
-            unconfirmed_external_ops=args.unconfirmed_ops,
-            review_contaminated=args.review_contaminated,
-            next_step_exceeds_capacity=args.next_step_exceeds_capacity,
-            required_signals_unknown=args.unknown_telemetry,
+            model_name=args.model,
+            mode=args.mode,
+            provider=args.provider,
+            session_id=args.session_id,
+            call_overrides=call_overrides,
+            metric_overrides=metric_overrides,
+            commit_notification=False,
         )
+    except (ConfigError, ValueError) as exc:
+        if args.json:
+            _print_json({"error": str(exc)})
+        else:
+            print(f"Status error: {exc}", file=sys.stderr)
+        return 1
 
-    decision = evaluate_session(metrics)
     if args.status_line:
         print(decision.status_line)
         return 0
@@ -276,11 +346,25 @@ def _cmd_status(args: argparse.Namespace) -> int:
     else:
         print(decision.status_line)
         print(f"Zone: {decision.zone.value} | Action: {decision.action.value} | Phase: {decision.phase.value}")
-        print(f"Cache: {decision.cache_state.upper()} (remaining: {decision.cache_remaining_sec:.0f}s)")
+        lim_s = f"{decision.effective_context_limit:,}" if decision.effective_context_limit is not None else "UNKNOWN"
+        rem_s = f"{decision.remaining_tokens:,}" if decision.remaining_tokens is not None else "n/a"
+        print(f"Window: limit={lim_s} (source={decision.window_source}) | remaining={rem_s}")
+        ce = decision.cache_evidence or {}
+        lr = ce.get("last_request") or {}
+        idle_s = f"{ce['idle_sec']:.0f}s" if ce.get("idle_sec") is not None else "UNKNOWN"
+        print(f"Cache: last={lr.get('status', 'UNKNOWN')} | forecast={ce.get('forecast', 'UNKNOWN')} | idle={idle_s}")
+        comp = decision.compaction or {}
+        print(
+            f"Compaction: checkpoints={comp.get('checkpoint_count', 0)} | "
+            f"full={comp.get('full_compact_count', 0)} | unverified={comp.get('unverified_compacts', 0)}"
+        )
         for r in decision.reasons:
             print(f"  * {r}")
         for s in decision.suggestions:
             print(f"  -> {s}")
+        if decision.restore_card:
+            print("\nRestore Anchor Card:")
+            print(decision.restore_card)
     return 0
 
 
@@ -316,12 +400,10 @@ def _format_bounded_search_json(items: Sequence[Any], max_chars: int) -> str:
     if not max_chars or max_chars <= 0 or len(full_pretty) <= max_chars:
         return full_pretty
 
-    # Check if compact list fits untouched
     full_compact = json.dumps(dicts, ensure_ascii=False)
     if len(full_compact) <= max_chars:
         return full_compact
 
-    # Assemble item-by-item inside a valid JSON envelope with truncated/omitted_count metadata
     kept: List[Dict[str, Any]] = []
     total = len(dicts)
     for d in dicts:
@@ -543,6 +625,18 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
             print(f"Handoff error: {exc}", file=sys.stderr)
         return 1
 
+    pol = resolve_effective_policy(workspace=hi.workspace or ws_arg, harness=hi.harness)
+    eff_pin = args.pin or pol.spawn_pin_mode
+    eff_retire = args.retire or pol.spawn_source_retire
+    eff_title = args.spawn_title or f"Handoff: {hi.task_id} (rev {hi.revision})"
+    spawn_cmd = build_spawn_command(
+        result.snapshot_path,
+        title=eff_title,
+        pin_mode=eff_pin,
+        source_retire=eff_retire,
+        model=args.spawn_model or "",
+    )
+
     spawn_info: Optional[Dict[str, Any]] = None
     if args.spawn:
         spawn_info = maybe_spawn_antigravity_window(
@@ -554,11 +648,14 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
             workspace=hi.workspace,
             spawn_title=args.spawn_title,
             spawn_model=args.spawn_model,
+            pin_mode=eff_pin,
+            source_retire=eff_retire,
         )
 
     if args.json:
         payload = result.to_dict()
         payload["revision"] = hi.revision
+        payload["spawn_command"] = spawn_cmd
         if spawn_info is not None:
             payload["spawn"] = spawn_info
         _print_json(payload)
@@ -569,6 +666,7 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
             f"sha256={result.snapshot_sha256[:12]})"
         )
         print(f"Snapshot: {result.snapshot_path}")
+        print(f"Spawn command: {spawn_cmd}")
         if spawn_info is not None:
             status_msg = spawn_info.get("spawn_status", "spawned")
             conv_id = spawn_info.get("conversation_id", "")
@@ -590,6 +688,258 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
                 )
             )
     return 0
+
+
+def _parse_snapshot_for_spawn(snapshot_path: Path) -> Dict[str, str]:
+    raw_bytes = snapshot_path.read_bytes()
+    sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    text = raw_bytes.decode("utf-8", errors="replace")
+    meta: Dict[str, str] = {"sha256": sha256}
+    tm = _SNAP_TITLE_RE.search(text)
+    meta["title"] = tm.group(1).strip() if tm else f"Handoff: {snapshot_path.stem}"
+    for key, pat in _SNAP_FIELD_RE.items():
+        m = pat.search(text)
+        meta[key] = m.group(1).strip() if m else ""
+    if not meta["task_id"]:
+        meta["task_id"] = snapshot_path.stem
+    if not meta["role"]:
+        meta["role"] = "coding"
+    if not meta["next_step"]:
+        meta["next_step"] = "Read the handoff snapshot, verify live state, and continue."
+    return meta
+
+
+def _cmd_spawn(args: argparse.Namespace) -> int:
+    ws_arg = _get_workspace(args)
+    pol = resolve_effective_policy(
+        workspace=ws_arg,
+        home_dir=getattr(args, "home_dir", None),
+        harness="antigravity",
+    )
+    eff_pin = args.pin or pol.spawn_pin_mode
+    eff_retire = args.retire or pol.spawn_source_retire
+
+    seed_prompt = args.seed or ""
+    title = args.title or ""
+    if args.snapshot:
+        snap_path = Path(args.snapshot).expanduser().resolve()
+        if not snap_path.exists():
+            msg = f"Handoff snapshot not found: {snap_path}"
+            if args.json:
+                _print_json({"error": msg})
+            else:
+                print(f"Error: {msg}", file=sys.stderr)
+            return 2
+        snap_meta = _parse_snapshot_for_spawn(snap_path)
+        if not title:
+            title = f"Handoff: {snap_meta['title']}" if not snap_meta["title"].startswith("Handoff:") else snap_meta["title"]
+        if not seed_prompt:
+            seed_prompt = render_pointer_seed(
+                snapshot_path=snap_path,
+                snapshot_sha256=snap_meta["sha256"],
+                task_id=snap_meta["task_id"],
+                role=snap_meta["role"],
+                next_step=snap_meta["next_step"],
+            )
+    if not seed_prompt:
+        msg = "Provide --snapshot <path> or --seed <prompt>."
+        if args.json:
+            _print_json({"error": msg})
+        else:
+            print(f"Error: {msg}", file=sys.stderr)
+        return 2
+    if not title:
+        title = "Handoff Takeover"
+
+    try:
+        res = create_pinned_handoff_conversation(
+            title=title,
+            seed_prompt=seed_prompt,
+            project_id=args.project_id,
+            model=args.model,
+            tags=args.tag,
+            pin_mode=eff_pin,
+            source_retire=eff_retire,
+            source_conversation_id=args.source_id,
+            dry_run=args.dry_run,
+        )
+    except (ValueError, RuntimeError) as exc:
+        if args.json:
+            _print_json({"error": str(exc)})
+        else:
+            print(f"Spawn error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        _print_json(res)
+    else:
+        if res.get("dry_run"):
+            print(f"[DRY-RUN] Ready to spawn '{res['title']}' via {res['create_endpoint']}")
+            print(f"  pin_mode={res['pin_mode']} | source_retire={res['source_retire']} | configured={res['configured']}")
+        else:
+            print(
+                f"[{res.get('spawn_status', 'spawned')}] conversation_id={res.get('conversation_id')} | "
+                f"pinned={res.get('pinned')} | verified={res.get('new_window_verified')} | "
+                f"source_retired={res.get('source_retired')}"
+            )
+            if res.get("error"):
+                print(f"  Error: {res['error']}", file=sys.stderr)
+
+    if not res.get("dry_run") and res.get("spawn_status") != "spawned":
+        return 1
+    return 0
+
+
+def _cmd_config(args: argparse.Namespace) -> int:
+    ws_arg = _get_workspace(args)
+    home_arg = getattr(args, "home_dir", None)
+    subcmd = args.config_cmd
+
+    try:
+        if subcmd == "show":
+            if args.check:
+                chk = validate_configs(workspace=ws_arg, home_dir=home_arg)
+                if args.json:
+                    _print_json(chk)
+                else:
+                    print(f"Config check: {'OK' if chk['ok'] else 'ERRORS'}")
+                    for err in chk["errors"]:
+                        print(f"  [ERROR] {err}")
+                    for warn in chk["warnings"]:
+                        print(f"  [WARN] {warn}")
+                return 0 if chk["ok"] else 1
+
+            sid = _resolve_current_session_id(args.session) if args.session else ""
+            pol = resolve_effective_policy(
+                workspace=ws_arg,
+                home_dir=home_arg,
+                harness=args.harness or "",
+                model_name=args.model or "",
+                mode=args.mode or "",
+                provider=args.provider or "",
+                session_id=sid,
+            )
+            out = pol.to_dict()
+            if not args.explain:
+                out.pop("explain", None)
+            if args.json:
+                _print_json(out)
+            else:
+                print(
+                    f"Effective Policy: preset={pol.preset} | thresholds={pol.yellow_pct:.0f}%/{pol.red_pct:.0f}%/{pol.critical_pct:.0f}% "
+                    f"(hysteresis {pol.hysteresis_pct:.0f}%) | notifications={pol.notifications}"
+                )
+                print(
+                    f"Role: {pol.role} ({pol.role_source}) | Billing: {pol.billing_mode} | "
+                    f"Spawn: pin={pol.spawn_pin_mode}, retire={pol.spawn_source_retire}"
+                )
+                if args.explain:
+                    print("\nProvenance (--explain):")
+                    for k, src in sorted(pol.explain.items()):
+                        print(f"  - {k}: {src}")
+                for w in pol.warnings:
+                    print(f"  [WARN] {w}")
+            return 0
+
+        if subcmd == "preset":
+            scope = "global" if args.is_global else "workspace"
+            res = update_config_preset(args.name, scope=scope, workspace=ws_arg, home_dir=home_arg)
+            if args.json:
+                _print_json(res)
+            else:
+                print(f"Updated {scope} preset -> {res['preset']} ({res['path']})")
+                if res.get("backup_path"):
+                    print(f"  Backup: {res['backup_path']}")
+            return 0
+
+        if subcmd == "set":
+            scope = "global" if args.is_global else "workspace"
+            parsed_val = parse_config_value(args.value)
+            sid = _resolve_current_session_id(args.session, strict=True) if args.session else None
+            res = update_config_key(
+                args.key,
+                parsed_val,
+                scope=scope,
+                workspace=ws_arg,
+                home_dir=home_arg,
+                session_id=sid,
+                match_harness=args.harness,
+                match_model=args.model,
+                match_mode=args.mode,
+                match_provider=args.provider,
+            )
+            if args.json:
+                _print_json(res)
+            else:
+                print(f"Set {res['target']} = {res['value']!r} ({res['path']})")
+            return 0
+
+        if subcmd == "unset":
+            scope = "global" if args.is_global else "workspace"
+            sid = _resolve_current_session_id(args.session, strict=True) if args.session else None
+            res = unset_config_key(
+                args.key,
+                scope=scope,
+                workspace=ws_arg,
+                home_dir=home_arg,
+                session_id=sid,
+                match_harness=args.harness,
+                match_model=args.model,
+                match_mode=args.mode,
+                match_provider=args.provider,
+            )
+            if args.json:
+                _print_json(res)
+            else:
+                status = "Removed" if res["removed"] else "Not set"
+                print(f"{status}: {args.key} ({res['path']})")
+            return 0
+
+        if subcmd == "snooze":
+            ws_path = Path(ws_arg).expanduser().resolve() if ws_arg else Path.cwd().resolve()
+            sid = _resolve_current_session_id(args.session, strict=True)
+            eff_h = args.harness
+            if not eff_h:
+                eff_h = resolve_effective_policy(workspace=ws_path, home_dir=home_arg).harness_default
+            db_p = resolve_notification_db_path(ws_path, home_dir=home_arg, explicit_db=_get_db(args))
+            res = NotificationStore(db_p).set_snooze(
+                workspace=ws_path,
+                harness=eff_h,
+                session_id=sid,
+                spec=args.duration,
+            )
+            if args.json:
+                _print_json(res)
+            else:
+                print(f"Snoozed alerts for {eff_h}:{sid} ({args.duration})")
+            return 0
+
+        if subcmd == "mute":
+            ws_path = Path(ws_arg).expanduser().resolve() if ws_arg else Path.cwd().resolve()
+            sid = _resolve_current_session_id(args.session, strict=True)
+            eff_h = args.harness
+            if not eff_h:
+                eff_h = resolve_effective_policy(workspace=ws_path, home_dir=home_arg).harness_default
+            muted = args.state.lower() == "on"
+            db_p = resolve_notification_db_path(ws_path, home_dir=home_arg, explicit_db=_get_db(args))
+            res = NotificationStore(db_p).set_mute(
+                workspace=ws_path,
+                harness=eff_h,
+                session_id=sid,
+                muted=muted,
+            )
+            if args.json:
+                _print_json(res)
+            else:
+                print(f"Mute {'ON' if muted else 'OFF'} for {eff_h}:{sid}")
+            return 0
+    except (ConfigError, ValueError) as exc:
+        if args.json:
+            _print_json({"error": str(exc)})
+        else:
+            print(f"Config error: {exc}", file=sys.stderr)
+        return 1
+    return 2
 
 
 def _cmd_slim(args: argparse.Namespace) -> int:
@@ -694,7 +1044,6 @@ def _cmd_hook(args: argparse.Namespace) -> int:
             no_cooldown=args.no_cooldown,
             home_dir=args.home_dir,
         )
-        # Always emit ASCII-escaped JSON so legacy Windows GBK/cp1252 pipes never raise UnicodeEncodeError
         sys.stdout.write(json.dumps(out, ensure_ascii=True) + "\n")
         sys.stdout.flush()
         return int(rc)
@@ -733,7 +1082,6 @@ def _cmd_setup(args: argparse.Namespace) -> int:
 
 def _cmd_install(args: argparse.Namespace) -> int:
     ws_arg = _get_workspace(args) or "."
-    # Optional interactive mode on `install --interactive` (strictly non-blocking unless interactive TTY without --yes/flags)
     if (
         getattr(args, "interactive", False)
         and (not getattr(args, "yes", False))
@@ -887,6 +1235,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "harness_installations": harness_installations,
         "roles_available": sorted(ROLE_POLICIES.keys()),
         "harness_presets": sorted(HARNESS_PRESETS.keys()),
+        "config_presets": sorted(CONFIG_PRESETS.keys()),
     }
     if hook_self_test is not None:
         report["hook_self_test"] = hook_self_test
@@ -918,7 +1267,6 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    # Shared parent parser with SUPPRESS defaults so --workspace / --db work before OR after subcommands!
     common_parser = argparse.ArgumentParser(add_help=False)
     common_parser.add_argument("--db", default=argparse.SUPPRESS, help="Override SQLite cold vault path")
     common_parser.add_argument(
@@ -927,7 +1275,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         prog="handoff-mem",
-        description="Cache-aware session governance, state-machine cold vault, and lossless handoffs.",
+        description="Honest capacity-aware session governance, state-machine cold vault, and lossless handoffs.",
         parents=[common_parser],
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -935,32 +1283,50 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     # init
-    p_init = sub.add_parser("init", parents=[common_parser], help="Initialize .handoff-mem cold vault and config")
-    p_init.add_argument("--role", default="coding", help="Default role profile")
+    p_init = sub.add_parser("init", parents=[common_parser], help="Initialize .handoff-mem cold vault and v2 config")
+    p_init.add_argument("--role", default="auto", help="Default role profile (default: auto)")
     p_init.add_argument("--harness", default="antigravity", help="Default harness preset")
     p_init.add_argument("--force", action="store_true", help="Overwrite config.json")
     p_init.add_argument("--json", action="store_true")
     p_init.set_defaults(func=_cmd_init)
 
     # status
-    p_st = sub.add_parser("status", parents=[common_parser], help="Evaluate 4D session health & Prompt Cache window")
-    p_st.add_argument("--role", default="coding")
-    p_st.add_argument("--harness", default="antigravity")
-    p_st.add_argument("--turns", type=int)
-    p_st.add_argument("--context-pct", type=float)
-    p_st.add_argument("--context-tokens", type=int)
-    p_st.add_argument("--context-limit", type=int)
+    p_st = sub.add_parser("status", parents=[common_parser], help="Evaluate session health via unified v0.3.0 engine")
+    p_st.add_argument("--role", default=None)
+    p_st.add_argument("--harness", default=None)
+    p_st.add_argument("--model", default=None)
+    p_st.add_argument("--mode", default=None)
+    p_st.add_argument("--provider", default=None)
+    p_st.add_argument("--session-id", default=None)
+    p_st.add_argument("--billing-mode", default=None, choices=["auto", "subscription", "api", "unknown"])
+    p_st.add_argument("--preset", default=None, choices=["strict", "balanced", "relaxed", "silent"])
+    p_st.add_argument("--turns", type=int, default=None)
+    p_st.add_argument("--context-pct", type=float, default=None)
+    p_st.add_argument("--context-tokens", type=int, default=None)
+    p_st.add_argument("--context-limit", type=int, default=None)
+    p_st.add_argument("--next-step-delta", type=int, default=None)
+    p_st.add_argument("--measured-base-overhead", type=int, default=None)
     p_st.add_argument("--b10-mib", type=float, default=None)
     p_st.add_argument("--media-count", type=int, default=None)
-    p_st.add_argument("--media-equiv", type=float)
-    p_st.add_argument("--w5-mib", type=float)
-    p_st.add_argument("--drift-count", type=int, default=0)
-    p_st.add_argument("--compact-count", type=int, default=0)
+    p_st.add_argument("--media-equiv", type=float, default=None)
+    p_st.add_argument("--w5-mib", type=float, default=None)
+    p_st.add_argument("--media-evidence-level", default=None, choices=["measured", "estimated", "potential"])
+    p_st.add_argument("--drift-count", type=int, default=None)
+    p_st.add_argument("--compact-count", type=int, default=None)
+    p_st.add_argument("--compact-verified", action="store_true")
+    p_st.add_argument("--verify-compact", action="store_true", help="Mark the latest compaction as verified and persist")
+    p_st.add_argument("--compact-id", default=None, help="Explicit compact event ID for --verify-compact")
     p_st.add_argument("--freeze", "--freeze-zone", dest="freeze", action="store_true")
-    p_st.add_argument("--freeze-reason")
-    p_st.add_argument("--idle-sec", type=float)
-    p_st.add_argument("--cache-ttl", type=int)
-    p_st.add_argument("--cache-hit-ratio", type=float)
+    p_st.add_argument("--freeze-reason", default=None)
+    p_st.add_argument("--idle-sec", type=float, default=None)
+    p_st.add_argument("--cache-ttl", type=int, default=None)
+    p_st.add_argument("--cache-ttl-policy", default=None)
+    p_st.add_argument("--cache-hit-ratio", type=float, default=None)
+    p_st.add_argument("--token-semantics", default=None, choices=["inclusive", "disjoint", "unknown"])
+    p_st.add_argument("--last-input-tokens", type=int, default=None)
+    p_st.add_argument("--last-cache-read-tokens", type=int, default=None)
+    p_st.add_argument("--repeated-steps", type=int, default=None)
+    p_st.add_argument("--api-price-tier-tokens", type=int, default=None)
     p_st.add_argument("--dynamic-state", action="store_true")
     p_st.add_argument("--state-age-sec", type=int, default=0)
     p_st.add_argument("--authority-changed", action="store_true")
@@ -978,6 +1344,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--auto-scan", action="store_true", help="Auto-scan latest local harness session")
     p_st.add_argument("--status-line", action="store_true", help="Output only the 1-line status bar")
     p_st.add_argument("--compact-guard", action="store_true", help="Evaluate 8-item /compact guard")
+    p_st.add_argument("--home-dir", default=None, help="Override home directory (for isolated testing)")
     p_st.add_argument("--json", action="store_true")
     p_st.set_defaults(func=_cmd_status)
 
@@ -1007,12 +1374,98 @@ def build_parser() -> argparse.ArgumentParser:
     p_ho.add_argument("--verify-paths", action="store_true")
     p_ho.add_argument("--persist-decisions", action="store_true")
     p_ho.add_argument("--dry-run", action="store_true")
-    p_ho.add_argument("--spawn", action="store_true", help="Spawn a pinned takeover window on Antigravity (gracefully degrades if env absent)")
+    p_ho.add_argument("--spawn", action="store_true", help="Spawn a takeover window on Antigravity (gracefully degrades if env absent)")
     p_ho.add_argument("--spawn-title", help="Custom title for spawned takeover conversation")
-    p_ho.add_argument("--spawn-model", default="pro", help="Model hint for spawned takeover conversation (default: pro)")
+    p_ho.add_argument("--spawn-model", default=None, help="Optional model hint for spawned takeover conversation")
+    p_ho.add_argument("--pin", choices=["auto", "always", "never"], default=None, help="Pin inheritance mode (default from config: auto)")
+    p_ho.add_argument("--retire", choices=["mark", "archive", "unpin-only", "none"], default=None, help="Source retirement mode (default from config: mark)")
     p_ho.add_argument("--clipboard-text", action="store_true")
     p_ho.add_argument("--json", action="store_true")
     p_ho.set_defaults(func=_cmd_handoff)
+
+    # spawn (Antigravity product.v1.ConversationService takeover with pin inheritance & safe source retirement)
+    p_sp = sub.add_parser(
+        "spawn",
+        parents=[common_parser],
+        help="Spawn a takeover window via Antigravity product.v1.ConversationService with pin inheritance & safe source retirement",
+    )
+    p_sp.add_argument("--snapshot", help="Path to published hot handoff markdown snapshot")
+    p_sp.add_argument("--title", help="Title for the new takeover conversation")
+    p_sp.add_argument("--seed", help="Override initial pointer seed prompt")
+    p_sp.add_argument("--pin", choices=["auto", "always", "never"], default=None, help="Pin inheritance mode (auto|always|never)")
+    p_sp.add_argument("--retire", choices=["mark", "archive", "unpin-only", "none"], default=None, help="Source retirement mode (mark|archive|unpin-only|none)")
+    p_sp.add_argument("--model", default=None, help="Model alias or ID (e.g. pro, flash)")
+    p_sp.add_argument("--project-id", default=None, help="Antigravity projectId (defaults to $ANTIGRAVITY_PROJECT_ID)")
+    p_sp.add_argument("--source-id", default=None, help="Source conversationId (defaults to $ANTIGRAVITY_CONVERSATION_ID)")
+    p_sp.add_argument("--tag", action="append", help="Tag for new conversation (repeatable)")
+    p_sp.add_argument("--dry-run", action="store_true", help="Preview RPC endpoints and payload without calling server")
+    p_sp.add_argument("--home-dir", default=None)
+    p_sp.add_argument("--json", action="store_true")
+    p_sp.set_defaults(func=_cmd_spawn)
+
+    # config (6 streamlined subcommands: show, preset, set, unset, snooze, mute)
+    p_cfg = sub.add_parser("config", parents=[common_parser], help="Manage v2 presets, scoped overrides, and per-session snooze/mute")
+    cfg_sub = p_cfg.add_subparsers(dest="config_cmd", required=True)
+
+    p_cshow = cfg_sub.add_parser("show", parents=[common_parser], help="Show resolved effective policy or validate config files")
+    p_cshow.add_argument("--session", default=None, help="Session ID or 'current'")
+    p_cshow.add_argument("--harness", default=None)
+    p_cshow.add_argument("--model", default=None)
+    p_cshow.add_argument("--mode", default=None)
+    p_cshow.add_argument("--provider", default=None)
+    p_cshow.add_argument("--explain", action="store_true", help="Include per-key provenance")
+    p_cshow.add_argument("--check", action="store_true", help="Validate config syntax, presets, and rule conflicts")
+    p_cshow.add_argument("--home-dir", default=None)
+    p_cshow.add_argument("--json", action="store_true")
+    p_cshow.set_defaults(func=_cmd_config)
+
+    p_cpre = cfg_sub.add_parser("preset", parents=[common_parser], help="Switch policy preset (strict|balanced|relaxed|silent)")
+    p_cpre.add_argument("name", choices=["strict", "balanced", "relaxed", "silent"])
+    p_cpre.add_argument("--global", dest="is_global", action="store_true")
+    p_cpre.add_argument("--home-dir", default=None)
+    p_cpre.add_argument("--json", action="store_true")
+    p_cpre.set_defaults(func=_cmd_config)
+
+    p_cset = cfg_sub.add_parser("set", parents=[common_parser], help="Set a config key at workspace, global, rule, or session scope")
+    p_cset.add_argument("key")
+    p_cset.add_argument("value")
+    p_cset.add_argument("--global", dest="is_global", action="store_true")
+    p_cset.add_argument("--session", default=None)
+    p_cset.add_argument("--harness", default=None)
+    p_cset.add_argument("--model", default=None)
+    p_cset.add_argument("--mode", default=None)
+    p_cset.add_argument("--provider", default=None)
+    p_cset.add_argument("--home-dir", default=None)
+    p_cset.add_argument("--json", action="store_true")
+    p_cset.set_defaults(func=_cmd_config)
+
+    p_cunset = cfg_sub.add_parser("unset", parents=[common_parser], help="Remove a config key from workspace, global, rule, or session scope")
+    p_cunset.add_argument("key")
+    p_cunset.add_argument("--global", dest="is_global", action="store_true")
+    p_cunset.add_argument("--session", default=None)
+    p_cunset.add_argument("--harness", default=None)
+    p_cunset.add_argument("--model", default=None)
+    p_cunset.add_argument("--mode", default=None)
+    p_cunset.add_argument("--provider", default=None)
+    p_cunset.add_argument("--home-dir", default=None)
+    p_cunset.add_argument("--json", action="store_true")
+    p_cunset.set_defaults(func=_cmd_config)
+
+    p_csnooze = cfg_sub.add_parser("snooze", parents=[common_parser], help="Snooze hook reminders for a session (e.g. 2h, 30m, 10t)")
+    p_csnooze.add_argument("duration", help="Snooze duration such as '2h', '30m', '1d', or '10t'")
+    p_csnooze.add_argument("--session", default="current")
+    p_csnooze.add_argument("--harness", default=None)
+    p_csnooze.add_argument("--home-dir", default=None)
+    p_csnooze.add_argument("--json", action="store_true")
+    p_csnooze.set_defaults(func=_cmd_config)
+
+    p_cmute = cfg_sub.add_parser("mute", parents=[common_parser], help="Mute or unmute hook reminders for a session")
+    p_cmute.add_argument("state", choices=["on", "off"])
+    p_cmute.add_argument("--session", default="current")
+    p_cmute.add_argument("--harness", default=None)
+    p_cmute.add_argument("--home-dir", default=None)
+    p_cmute.add_argument("--json", action="store_true")
+    p_cmute.set_defaults(func=_cmd_config)
 
     # record
     p_rec = sub.add_parser("record", parents=[common_parser], help="Record or supersede an item in the cold vault")
@@ -1094,7 +1547,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sl.set_defaults(func=_cmd_slim)
 
     # hook
-    p_hk = sub.add_parser("hook", parents=[common_parser], help="Cross-harness fail-open sentinel & SessionStart hook entrypoint")
+    p_hk = sub.add_parser("hook", parents=[common_parser], help="Cross-harness fail-open event-driven sentinel & SessionStart hook entrypoint")
     p_hk.add_argument(
         "--harness",
         required=True,
@@ -1108,16 +1561,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_hk.add_argument(
         "--role",
         default="auto",
-        choices=["auto", "coding", "orchestrator", "visual", "writing", "ops", "critic"],
+        choices=["auto", "coding", "orchestrator", "visual", "writing", "ops", "critic", "unresolved"],
     )
-    p_hk.add_argument("--cooldown-sec", type=int, default=DEFAULT_HOOK_COOLDOWN_SEC)
-    p_hk.add_argument("--min-turn-delta", type=int, default=DEFAULT_HOOK_MIN_TURN_DELTA)
+    p_hk.add_argument("--cooldown-sec", type=int, default=DEFAULT_HOOK_COOLDOWN_SEC, help=argparse.SUPPRESS)
+    p_hk.add_argument("--min-turn-delta", type=int, default=DEFAULT_HOOK_MIN_TURN_DELTA, help=argparse.SUPPRESS)
     p_hk.add_argument("--max-chars", type=int, default=None)
-    p_hk.add_argument("--no-cooldown", action="store_true", help="Bypass cooldown suppression (for testing)")
+    p_hk.add_argument("--no-cooldown", action="store_true", help="Force emit current alert state (for testing)")
     p_hk.add_argument("--home-dir", default=None, help="Override home directory (primarily for isolated testing)")
     p_hk.set_defaults(func=_cmd_hook)
 
-    # setup (human-friendly interactive wizard + non-blocking AI `--yes` one-shot)
+    # setup
     p_set = sub.add_parser(
         "setup",
         parents=[common_parser],

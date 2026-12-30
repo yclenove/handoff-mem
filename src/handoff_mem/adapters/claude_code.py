@@ -1,25 +1,35 @@
-"""Native adapter for Claude Code (~/.claude/projects/, Hooks, and 400K/1M auto-compact alignment)."""
+"""Native adapter for Claude Code (~/.claude/projects/, Hooks, and 400K/200K/1M auto-compact alignment)."""
 
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 from handoff_mem.adapters.base import (
+    COMMAND_TOOL_NAMES,
+    WRITE_EDIT_TOOL_NAMES,
     SessionScanResult,
     compute_idle_sec,
+    count_max_repeated_recent,
     format_hook_command,
-    infer_model_context_limit,
+    normalize_tool_command,
+    normalize_tool_path,
+    parse_iso_epoch,
     safe_mtime,
 )
+from handoff_mem.capabilities import lookup_preset_window, normalize_model_id
+from handoff_mem.models import CompactionKind, MediaEvidenceLevel
 
 CLAUDE_DEFAULT_AUTO_COMPACT_LIMIT = 400_000
 CLAUDE_HOOK_STDOUT_SAFE_CHARS = 9_000  # Stay safely under Claude Code's 10,000-char stdout cap
 CLAUDE_MCP_ADD_COMMAND = "claude mcp add handoff-mem -- handoff-mem-mcp"
-CLAUDE_COMPACT_SUBTYPES = frozenset(
-    {"compact_boundary", "microcompact_boundary", "compact", "auto_compact"}
+
+CLAUDE_FULL_COMPACT_SUBTYPES = frozenset(
+    {"compact_boundary", "compact", "auto_compact", "manual_compact"}
 )
+CLAUDE_MICRO_COMPACT_SUBTYPES = frozenset({"microcompact_boundary", "microcompact", "micro_compact"})
 
 
 def default_claude_projects_dir(home_dir: Optional[Union[str, Path]] = None) -> Path:
@@ -33,27 +43,48 @@ def scan_claude_session(
     now: Optional[float] = None,
     context_limit: Optional[int] = None,
 ) -> SessionScanResult:
-    """Scan a Claude Code session JSONL file for exact usage tokens, compacts, active media, and idle_sec."""
+    """Scan a Claude Code session JSONL file for exact usage, full vs micro compacts, measured media, and honest idle_sec."""
     path = Path(jsonl_path).expanduser()
     if not path.exists():
         raise FileNotFoundError(f"Claude Code transcript not found: {path}")
 
+    ref_now = time.time() if now is None else float(now)
     st = path.stat()
     size = int(st.st_size)
 
     active_turns = 0
     total_user_turns = 0
-    compact_count = 0
+    full_compact_count = 0
+    micro_compact_count = 0
+    unverified_compacts = 0
+    context_epoch = 0
+    compaction_pending = False
+    last_compact_id = ""
+    last_compact_kind = ""
+
     active_image_count = 0
     active_image_bytes = 0
     exact_tokens: Optional[int] = None
+    last_input_tokens: Optional[int] = None
+    last_cache_read_tokens: Optional[int] = None
+    last_cache_write_tokens: Optional[int] = None
+    last_model_response_epoch: Optional[float] = None
     model_name = ""
+    prev_model_norm = ""
+    model_switched_recently = False
+
+    d2_events: List[str] = []
+    pending_cmds: Dict[str, str] = {}
+    recent_texts: List[str] = []
+    calibration_candidates: List[Dict[str, Any]] = []
+    non_empty_lines = 0
 
     with path.open("r", encoding="utf-8", errors="replace") as fh:
-        for raw in fh:
+        for line_no, raw in enumerate(fh, start=1):
             line = raw.strip()
             if not line:
                 continue
+            non_empty_lines += 1
             try:
                 obj = json.loads(line)
             except json.JSONDecodeError:
@@ -64,11 +95,57 @@ def scan_claude_session(
             rtype = str(obj.get("type", "")).lower()
             if rtype == "system":
                 subtype = str(obj.get("subtype", "")).strip().lower()
-                if subtype in CLAUDE_COMPACT_SUBTYPES:
-                    compact_count += 1
+                if subtype in CLAUDE_MICRO_COMPACT_SUBTYPES:
+                    # Microcompact trims tool outputs locally; do NOT increment full_compact_count or wipe active media!
+                    micro_compact_count += 1
+                    continue
+                if subtype in CLAUDE_FULL_COMPACT_SUBTYPES:
+                    trigger = str(
+                        obj.get("trigger")
+                        or (obj.get("compactMetadata") or {}).get("trigger")
+                        or ""
+                    ).strip().lower()
+                    kind = (
+                        CompactionKind.COMPACT_MANUAL.value
+                        if (subtype == "manual_compact" or trigger == "manual")
+                        else CompactionKind.COMPACT_AUTO.value
+                    )
+                    cp_id = str(
+                        obj.get("uuid")
+                        or obj.get("id")
+                        or f"cc-cp-{line_no}-{obj.get('timestamp') or ''}"
+                    )
+                    if (
+                        kind == CompactionKind.COMPACT_AUTO.value
+                        and exact_tokens is not None
+                        and exact_tokens > 0
+                        and model_name
+                        and not model_switched_recently
+                    ):
+                        calibration_candidates.append(
+                            {
+                                "compact_event_id": cp_id,
+                                "observed_tokens": int(exact_tokens),
+                                "model_norm": normalize_model_id(model_name),
+                            }
+                        )
+                    full_compact_count += 1
+                    unverified_compacts += 1
+                    context_epoch += 1
+                    last_compact_id = cp_id
+                    last_compact_kind = kind
                     active_turns = 0
                     active_image_count = 0
                     active_image_bytes = 0
+                    # Clear pre-compaction tokens until next real assistant usage arrives
+                    exact_tokens = None
+                    last_input_tokens = None
+                    last_cache_read_tokens = None
+                    last_cache_write_tokens = None
+                    compaction_pending = True
+                    d2_events.clear()
+                    pending_cmds.clear()
+                    recent_texts.clear()
                 continue
 
             msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
@@ -77,7 +154,17 @@ def scan_claude_session(
                 mdl = msg.get("model")
                 is_synthetic = isinstance(mdl, str) and mdl.strip().lower() == "<synthetic>"
                 if isinstance(mdl, str) and mdl.strip() and not is_synthetic:
+                    new_norm = normalize_model_id(mdl)
+                    model_switched_recently = bool(prev_model_norm and new_norm and new_norm != prev_model_norm)
+                    if new_norm:
+                        prev_model_norm = new_norm
                     model_name = mdl.strip()
+
+                if not is_synthetic:
+                    ep = parse_iso_epoch(obj.get("timestamp") or obj.get("created_at"))
+                    if ep is not None:
+                        last_model_response_epoch = ep
+
                 usage = msg.get("usage")
                 if isinstance(usage, dict) and not is_synthetic:
                     try:
@@ -87,6 +174,10 @@ def scan_claude_session(
                         total_in = inp + cc_create + cc_read
                         if total_in > 0:
                             exact_tokens = total_in
+                            last_input_tokens = inp
+                            last_cache_read_tokens = cc_read
+                            last_cache_write_tokens = cc_create
+                            compaction_pending = False
                     except (TypeError, ValueError):
                         pass
 
@@ -98,42 +189,94 @@ def scan_claude_session(
 
             if rtype == "user" or (rtype == "assistant" and not is_synthetic):
                 content = msg.get("content")
+                # S0-5: Never feed chat prose (string content or text blocks) into D1;
+                # ONLY whitelisted mutating tool_use calls (edit paths & shell commands) enter `recent_texts`.
                 if isinstance(content, list):
                     for block in content:
-                        if isinstance(block, dict) and block.get("type") == "image":
+                        if not isinstance(block, dict):
+                            continue
+                        btype = str(block.get("type", "")).lower()
+                        if btype == "image":
                             active_image_count += 1
                             src = block.get("source") if isinstance(block.get("source"), dict) else {}
                             data_str = str(src.get("data", ""))
                             active_image_bytes += (len(data_str) * 3) // 4 if data_str else 256 * 1024
+                        elif btype == "tool_use":
+                            tname = str(block.get("name") or "").strip().lower()
+                            inp_obj = block.get("input") if isinstance(block.get("input"), dict) else {}
+                            if tname in WRITE_EDIT_TOOL_NAMES:
+                                norm_p = normalize_tool_path(
+                                    inp_obj.get("file_path") or inp_obj.get("path") or inp_obj.get("target_file") or inp_obj.get("Path")
+                                )
+                                if norm_p:
+                                    sig = f"edit:{norm_p}"
+                                    d2_events.append(sig)
+                                    recent_texts.append(sig)
+                            elif tname in COMMAND_TOOL_NAMES:
+                                norm_c = normalize_tool_command(
+                                    inp_obj.get("command") or inp_obj.get("cmd") or inp_obj.get("CommandLine")
+                                )
+                                if norm_c:
+                                    tid = str(block.get("id") or "").strip()
+                                    if tid:
+                                        pending_cmds[tid] = norm_c
+                                    recent_texts.append(norm_c)
+                        elif btype == "tool_result" and rtype == "user":
+                            tid = str(block.get("tool_use_id") or "").strip()
+                            if tid and tid in pending_cmds:
+                                matched_cmd = pending_cmds.pop(tid)
+                                fail_sig = f"cmd_fail:{matched_cmd}"
+                                if block.get("is_error") is True:
+                                    d2_events.append(fail_sig)
+                                else:
+                                    d2_events = [e for e in d2_events if e != fail_sig]
 
-    resolved_limit = (
-        int(context_limit)
-        if context_limit is not None
-        else infer_model_context_limit(
-            model_name, "claude-code", default=CLAUDE_DEFAULT_AUTO_COMPACT_LIMIT
-        )
+    manual_limit = int(context_limit) if context_limit is not None else None
+    if manual_limit is not None:
+        resolved_limit = manual_limit
+    else:
+        preset_c, preset_a, _ = lookup_preset_window("claude-code", model_name)
+        known = [x for x in (preset_c, preset_a) if x is not None and x > 0]
+        resolved_limit = min(known) if known else CLAUDE_DEFAULT_AUTO_COMPACT_LIMIT
+
+    # Honest idle_sec anchored strictly to real assistant response timestamp
+    idle_sec: Optional[float] = (
+        round(compute_idle_sec(last_model_response_epoch, now=ref_now), 2)
+        if last_model_response_epoch is not None
+        else None
     )
 
-    idle_sec = compute_idle_sec(st.st_mtime, now=now)
-    if exact_tokens is not None:
+    if compaction_pending:
+        est_tokens = 0
+        telemetry_confidence = "unknown"
+    elif exact_tokens is not None:
         est_tokens = exact_tokens
         telemetry_confidence = "exact"
-    else:
+    elif non_empty_lines > 0:
         est_tokens = max(0, (size - active_image_bytes) // 4) + active_image_count * 1_600
         telemetry_confidence = "estimated"
+    else:
+        est_tokens = 0
+        telemetry_confidence = "unknown"
 
     notes = [
         f"Aligned with Claude Code auto-compact limit ({resolved_limit:,} tokens).",
         f"Hook stdout budget capped at {CLAUDE_HOOK_STDOUT_SAFE_CHARS} chars to avoid 10K truncation.",
     ]
-    if telemetry_confidence == "exact":
+    if compaction_pending:
+        notes.append("Compaction just occurred; awaiting next assistant usage record.")
+    elif telemetry_confidence == "exact":
         notes.append(
             f"Exact token telemetry from assistant message.usage ({est_tokens:,} / {resolved_limit:,}"
             + (f", model={model_name}" if model_name else "")
             + ")."
         )
-    if compact_count > 0:
-        notes.append(f"Detected {compact_count} compact boundary event(s).")
+    if full_compact_count > 0:
+        notes.append(f"Detected {full_compact_count} full compact boundary event(s).")
+    if micro_compact_count > 0:
+        notes.append(f"Detected {micro_compact_count} local microcompact event(s) (excluded from full compact chain).")
+    if idle_sec is None:
+        notes.append("No assistant response timestamp found; idle_sec & cache temperature are UNKNOWN.")
 
     return SessionScanResult(
         harness="claude-code",
@@ -150,13 +293,33 @@ def scan_claude_session(
         estimated_turns=active_turns,
         estimated_context_tokens=est_tokens,
         context_limit=resolved_limit,
-        idle_sec=round(idle_sec, 2),
+        idle_sec=idle_sec,
         last_modified_epoch=st.st_mtime,
         notes=notes,
-        compact_count=compact_count,
+        compact_count=full_compact_count,
         total_user_turns=total_user_turns,
         model_name=model_name,
         telemetry_confidence=telemetry_confidence,
+        provider="anthropic",
+        token_semantics="disjoint",
+        manual_context_limit=manual_limit,
+        last_input_tokens=last_input_tokens,
+        last_cache_read_tokens=last_cache_read_tokens,
+        last_cache_write_tokens=last_cache_write_tokens,
+        last_model_response_epoch=last_model_response_epoch,
+        telemetry_as_of=ref_now,
+        full_compact_count=full_compact_count,
+        micro_compact_count=micro_compact_count,
+        unverified_compacts=unverified_compacts,
+        last_compact_id=last_compact_id,
+        last_compact_kind=last_compact_kind,
+        context_epoch=context_epoch,
+        compaction_pending=compaction_pending,
+        media_evidence_level=MediaEvidenceLevel.MEASURED.value,
+        repeated_edit_or_cmd_count=count_max_repeated_recent(d2_events, window=8),
+        recent_texts=recent_texts[-12:],
+        calibration_candidates=calibration_candidates,
+        has_telemetry=bool(non_empty_lines > 0),
     )
 
 
@@ -209,7 +372,7 @@ def generate_claude_hooks_config(
     """Generate hooks-only PreCompact, Stop, and SessionStart snippet for ~/.claude/settings.json.
 
     Keeps mcpServers out of settings.json (use .mcp.json or `claude mcp add`),
-    delegates live telemetry & cooldown filtering to `handoff-mem hook`,
+    delegates live telemetry & event-driven deduplication to `handoff-mem hook`,
     and never writes CLAUDE.md into project subdirs.
     """
     ws_args = ["--workspace", str(workspace)] if workspace else []

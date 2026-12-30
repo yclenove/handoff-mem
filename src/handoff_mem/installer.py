@@ -571,14 +571,15 @@ def merge_codex_config_toml_text(
     existing_text: str,
     *,
     mcp_command: str = "handoff-mem-mcp",
-    token_limit: int = CODEX_AUTO_COMPACT_TOKEN_LIMIT,
+    token_limit: Optional[int] = None,
     db_path: Optional[str] = None,
     workspace: Optional[str] = None,
 ) -> str:
-    """Safely merge `[mcp_servers.handoff_mem]` and root `model_auto_compact_token_limit` into Codex config.toml.
+    """Safely merge `[mcp_servers.handoff_mem]` into Codex config.toml without self-planting auto-compact limits.
 
-    Validates input and output via stdlib `tomllib` (Python 3.11+), strips UTF-8 BOM, tracks multiline arrays
-    & strings when placing root keys, refuses unclosed markers, and never destroys user config.
+    Validates input and output via stdlib `tomllib` (Python 3.11+), strips UTF-8 BOM, removes legacy
+    v0.2 `# handoff-mem managed` self-planted limit lines while preserving any user-authored
+    `model_auto_compact_token_limit`, refuses unclosed markers, and never destroys user config.
     """
     clean_input = existing_text.lstrip("\ufeff").replace("\r\n", "\n")
     _validate_toml_text(clean_input, context="before merge")
@@ -586,6 +587,8 @@ def merge_codex_config_toml_text(
     raw_lines = clean_input.splitlines()
     lines = _strip_paired_toml_managed_blocks(raw_lines)
     lines = _strip_simple_unmanaged_handoff_section(lines)
+    # Clean up legacy v0.2 self-planted `# handoff-mem managed` limit lines without touching user-authored limits
+    lines = [ln for ln in lines if not (_TOML_LIMIT_RE.match(ln) and TOML_LIMIT_TAG in ln)]
 
     while lines and not lines[-1].strip():
         lines.pop()
@@ -608,7 +611,8 @@ def merge_codex_config_toml_text(
             for h in headers
         )
 
-    if not has_root_limit:
+    # Only insert model_auto_compact_token_limit when explicitly requested by caller (never auto-plant 272000!)
+    if token_limit is not None and int(token_limit) > 0 and not has_root_limit:
         limit_line = f"model_auto_compact_token_limit = {int(token_limit)}  {TOML_LIMIT_TAG}"
         if first_table_idx is None:
             if lines:
@@ -967,7 +971,6 @@ def install_harnesses(
 
             toml_path = home / ".codex" / "config.toml"
             toml_snippet = generate_codex_config_toml(
-                token_limit=CODEX_AUTO_COMPACT_TOKEN_LIMIT,
                 mcp_command=mcp_bin,
                 db_path=db_path,
                 workspace=global_ws,
@@ -978,7 +981,7 @@ def install_harnesses(
                 "path": str(toml_path),
                 "target_path": str(toml_path),
                 "snippet": toml_snippet,
-                "note": "Safely merges fenced [mcp_servers.handoff_mem] & 272K tier guard without touching notify/plugins.",
+                "note": "Safely merges fenced [mcp_servers.handoff_mem] without planting auto-compact limits or touching notify/plugins.",
             }
             if print_only:
                 toml_rec["status"] = "print_only"
@@ -998,7 +1001,6 @@ def install_harnesses(
                         merged_toml = merge_codex_config_toml_text(
                             existing_toml,
                             mcp_command=mcp_bin,
-                            token_limit=CODEX_AUTO_COMPACT_TOKEN_LIMIT,
                             db_path=db_path,
                             workspace=global_ws,
                         )
@@ -1660,7 +1662,7 @@ def init_workspace_cold_vault(
     workspace: Union[str, Path],
     *,
     db_path: Optional[Union[str, Path]] = None,
-    role: str = "coding",
+    role: str = "auto",
     harness: str = "antigravity",
     force: bool = False,
 ) -> Dict[str, Any]:
@@ -1678,23 +1680,23 @@ def init_workspace_cold_vault(
         report = db.verify_integrity()
 
     cfg_path = state_dir / "config.json"
-    default_role = role if role and role != "auto" else "coding"
     if not cfg_path.exists() or force:
+        cfg_obj: Dict[str, Any] = {
+            "schema_version": 2,
+            "version": __version__,
+            "preset": "balanced",
+            "defaults": {
+                "harness": harness,
+                "billing_mode": "auto",
+            },
+            "db_path": str(resolved_db),
+            "hot_dir": str(hot_dir),
+        }
+        if role and role.strip().lower() != "auto":
+            cfg_obj["defaults"]["role"] = role.strip().lower()
         atomic_write_utf8_lf(
             cfg_path,
-            json.dumps(
-                {
-                    "version": __version__,
-                    "default_role": default_role,
-                    "default_harness": harness,
-                    "db_path": str(resolved_db),
-                    "hot_dir": str(hot_dir),
-                    "cache_ttl_sec": 300,
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-            + "\n",
+            json.dumps(cfg_obj, ensure_ascii=False, indent=2) + "\n",
         )
 
     return {
@@ -1900,7 +1902,7 @@ def run_setup_wizard(
         if install_hooks is None and selected_targets:
             try:
                 use_hooks = _prompt_yes_no(
-                    "Enable automatic handoff reminder hooks (silent when GREEN, 15m cooldown)? [Y/n]: ",
+                    "Enable automatic handoff reminder hooks (event-driven; silent when GREEN)? [Y/n]: ",
                     default=True,
                     input_fn=ask,
                 )

@@ -1,10 +1,33 @@
-"""handoff-mem: Cache-aware session governance, state-machine cold memory, and lossless handoffs."""
+"""handoff-mem: Honest capacity-aware session governance, state-machine cold memory, and lossless handoffs."""
 
 from __future__ import annotations
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
+from handoff_mem.cache import CacheEvidence, CacheLastRequest, evaluate_cache_evidence, resolve_token_semantics
+from handoff_mem.capabilities import (
+    BillingTierAssessment,
+    WindowResolution,
+    evaluate_api_price_tier,
+    lookup_preset_window,
+    normalize_model_id,
+    read_host_config_limits,
+    resolve_billing_mode,
+    resolve_effective_window,
+)
 from handoff_mem.cold_db import ColdDB, IntegrityReport, LedgerItem
+from handoff_mem.config import (
+    CONFIG_PRESETS,
+    ConfigConflictError,
+    ConfigError,
+    ResolvedPolicy,
+    resolve_effective_policy,
+    unset_config_key,
+    update_config_key,
+    update_config_preset,
+    validate_configs,
+)
+from handoff_mem.drift import DriftAssessment, build_restore_anchor_card, evaluate_drift, match_active_dead_ends
 from handoff_mem.handoff import (
     HandoffGateError,
     HandoffInput,
@@ -38,8 +61,13 @@ from handoff_mem.media_diet import (
 )
 from handoff_mem.models import (
     Action,
+    BillingMode,
+    CacheForecast,
     CompactGuardResult,
+    CompactionKind,
     HarnessCapabilities,
+    LimitSource,
+    MediaEvidenceLevel,
     Phase,
     PolicyDecision,
     RolePolicy,
@@ -47,6 +75,7 @@ from handoff_mem.models import (
     SessionMetrics,
     Zone,
 )
+from handoff_mem.notifications import NotificationDecision, NotificationStore, resolve_notification_db_path
 from handoff_mem.policy import (
     HARNESS_PRESETS,
     ROLE_POLICIES,
@@ -57,13 +86,24 @@ from handoff_mem.policy import (
     resolve_role_name,
 )
 from handoff_mem.receipts import ReceiptHit, fit_receipts_to_budget, search_receipts, zoom_receipt
+from handoff_mem.runtime import build_spawn_command, evaluate_runtime_session
 
 __all__ = [
     "__version__",
     "Action",
+    "BillingMode",
+    "BillingTierAssessment",
+    "CONFIG_PRESETS",
+    "CacheEvidence",
+    "CacheForecast",
+    "CacheLastRequest",
     "ColdDB",
     "CompactGuardResult",
+    "CompactionKind",
+    "ConfigConflictError",
+    "ConfigError",
     "ContactSheetResult",
+    "DriftAssessment",
     "HARNESS_PRESETS",
     "HandoffGateError",
     "HandoffInput",
@@ -72,19 +112,31 @@ __all__ = [
     "HarnessCapabilities",
     "IntegrityReport",
     "LedgerItem",
+    "LimitSource",
+    "MediaEvidenceLevel",
     "MissingOptionalDependencyError",
+    "NotificationDecision",
+    "NotificationStore",
     "Phase",
     "PolicyDecision",
     "ROLE_POLICIES",
     "ReceiptHit",
+    "ResolvedPolicy",
     "RolePolicy",
     "RoleProfileName",
     "SessionMetrics",
     "W5Simulation",
+    "WindowResolution",
     "Zone",
+    "build_restore_anchor_card",
+    "build_spawn_command",
     "detect_installed_harnesses",
     "ensure_gitignore_entry",
+    "evaluate_api_price_tier",
+    "evaluate_cache_evidence",
     "evaluate_compact_guard",
+    "evaluate_drift",
+    "evaluate_runtime_session",
     "evaluate_session",
     "fit_receipts_to_budget",
     "get_harness_preset",
@@ -92,15 +144,24 @@ __all__ = [
     "init_workspace_cold_vault",
     "inspect_harness_installations",
     "install_harnesses",
+    "lookup_preset_window",
+    "match_active_dead_ends",
+    "normalize_model_id",
     "pack_contact_sheet",
     "publish_handoff",
+    "read_host_config_limits",
     "render_bootstrap_prompt",
     "render_handoff_markdown",
     "render_pointer_seed",
     "render_preference_card",
     "repair_current",
+    "resolve_billing_mode",
     "resolve_binary_paths",
+    "resolve_effective_policy",
+    "resolve_effective_window",
+    "resolve_notification_db_path",
     "resolve_role_name",
+    "resolve_token_semantics",
     "run_hook_event",
     "run_hook_from_stdin",
     "run_hook_self_test",
@@ -108,6 +169,10 @@ __all__ = [
     "search_receipts",
     "simulate_w5",
     "uninstall_harnesses",
+    "unset_config_key",
+    "update_config_key",
+    "update_config_preset",
+    "validate_configs",
     "validate_handoff",
     "zoom_receipt",
 ]

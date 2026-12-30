@@ -18,7 +18,7 @@ Local-first session handoff and state-machine memory for AI coding agents. Pure 
 
 </div>
 
-- **Lossless window handoffs**: when a chat drags on or goes cold past the cache window, your agent writes a `<=150`-line `CURRENT.md` brief and emits a 1-line pointer seed. Paste it into a fresh chat and keep moving while leaving stale turns and old screenshots behind.
+- **Honest window governance & lossless handoffs**: evaluates real effective windows (`Harness × Model × Mode` — e.g. Antigravity Gemini 4 Neon `512K`, Codex runtime `model_context_window`, 70%/85%/95% with 5% hysteresis) and honest Cache telemetry. When it's time to switch, your agent writes a `<=150`-line `CURRENT.md` brief, prints a 1-line pointer seed, and gives you a ready-to-run `handoff-mem spawn` command.
 - **Dead ends stay buried**: cold memory lives in a local SQLite 4-state ledger. Superseded decisions are flipped to `superseded` in one transaction and hidden from default search, while failed approaches stay tagged `[DEAD_END / 禁区]`.
 - **95%+ less image upload traffic**: `handoff-mem slim` packs a batch of local screenshots into one `#01`-numbered WebP contact sheet before you attach them, stopping stateless tool loops from re-uploading tens of megabytes on every turn.
 
@@ -52,12 +52,12 @@ When `handoff_create` finishes, your agent outputs a Single-Line Pointer Seed in
 
 That's the whole handoff: **open a blank window → paste that line → press Enter.** The new agent reads the brief, checks the `sha256` digest and live repo state, pulls active cold memory on demand via `memory_search`, and executes the single next step.
 
-### Automatic background sentinel (silent until needed)
+### Automatic background sentinel (event-driven, zero nagging)
 
 You don't even have to remember to ask. Once installed, the native `handoff-mem hook` sentinel watches quietly in the background:
 
-- **Zero noise in GREEN / warm cache**: strictly fail-open (returns `{}` with exit code `0`), never interrupting your chat.
-- **One gentle line only when it matters**: alerts only when a session crosses a `RED` line (repeated compacts, context or media wire pressure) or drifts past a cold cache window, appending a short offer to run `handoff_create`. Automatically skips subagents and stop-hook loops, with a **15-minute (900s) / 5-turn cooldown** (bypassed only on zone escalation or a new compaction).
+- **Zero noise in GREEN or sustained states**: strictly fail-open (returns `{}` with exit code `0`), never interrupting your chat.
+- **Event-driven SQLite deduplication (no 15m nagging)**: alerts strictly on state transitions (`GREEN → YELLOW`, `YELLOW → RED`, first crossing of `95%`, confirmed next-step overflow, new full compaction, or drift escalation) using a `BEGIN IMMEDIATE` SQLite transaction. Even if you stay in `RED` for 100 more turns or overnight, it will **never** repeat-nag; recover to `GREEN` and it resets cleanly. Control per-session silence anytime with `handoff-mem config snooze 2h` / `10t` or `handoff-mem config mute on|off`.
 - **Automatic cold-memory wakeup**: `SessionStart` surfaces active locked decisions and `[DEAD_END / 禁区]` red lines from the project's `.handoff-mem/memory.sqlite3` as soon as a fresh window opens (and stays silent without creating a DB in uninitialized folders).
 
 ---
@@ -263,11 +263,9 @@ Auto-install writes: `~/.claude/skills/handoff-mem/SKILL.md`, `~/.claude/setting
 
 Auto-install writes: `~/.agents/skills/handoff-mem/SKILL.md`, `~/.codex/config.toml` (preserving existing `notify` and plugins), and `~/.codex/hooks.json`.
 
-1. Merge into `~/.codex/config.toml`:
+1. Merge into `~/.codex/config.toml` (preserves your own `model_auto_compact_token_limit`, `notify`, and plugins; `handoff-mem` adopts Codex's live `model_context_window` directly from session logs):
    ```toml
-   # handoff-mem: Codex CLI 272K tier protection & MCP server
-   model_auto_compact_token_limit = 272000
-
+   # handoff-mem: Codex CLI MCP server
    [mcp_servers.handoff_mem]
    command = "handoff-mem-mcp"
    args = []
@@ -457,15 +455,19 @@ In everyday work, MCP tools and background `hook` sentinels handle things automa
 - **Codex CLI**: parses `token_usage_record` / `last_token_usage` and compact events.
 
 <div align="center">
-<img src="assets/cli_demo.svg" alt="Terminal demo showing handoff-mem status returning YELLOW / HANDOFF (zero-loss cold cache swap), followed by handoff-mem handoff passing G1-G5 gates and emitting the Single-Line Pointer Seed" width="100%" />
+<img src="assets/cli_demo.svg" alt="Terminal demo showing handoff-mem status evaluating session capacity and handoff-mem handoff passing G1-G5 gates and emitting the Single-Line Pointer Seed" width="100%" />
 </div>
 
 ```bash
-# Evaluate 4D health (pass --auto-scan --harness claude-code|antigravity|codex to scan live logs)
-handoff-mem status --role coding --harness claude-code \
-  --context-pct 62 --turns 34 --idle-sec 420 --b10-mib 36 --w5-mib 18
+# Evaluate unified v0.3.0 health (pass --auto-scan --harness claude-code|antigravity|codex to scan live logs)
+handoff-mem status --role coding --harness claude-code --model claude-sonnet-4-5 \
+  --context-tokens 296000 --turns 34 --idle-sec 420
 
-# Validate G1-G5 gates, publish <=150-line Hot Brief, and print Single-Line Pointer Seed
+# Switch policy preset or inspect provenance
+handoff-mem config preset balanced   # strict | balanced | relaxed | silent
+handoff-mem config show --explain
+
+# Validate G1-G5 gates, publish <=150-line Hot Brief, and print Single-Line Pointer Seed + spawn command
 handoff-mem handoff --scope default --task-id refactor-1 --role coding --harness claude-code \
   --goal "Migrate session store to SQLite WAL" \
   --fact "pytest passed on local branch main" \
@@ -514,15 +516,17 @@ handoff-mem doctor --test-hook
 
 </details>
 
-#### 13 CLI subcommands
+#### 15 CLI subcommands
 
 | Command | Purpose |
 |---|---|
 | `handoff-mem setup` | Guided interactive setup wizard: detects installed AI clients, lets you pick targets and hooks, initializes `.handoff-mem/`, and runs `doctor --test-hook`; pass `--yes` / `-y` for non-interactive one-shot setup |
-| `handoff-mem init` | Create `.handoff-mem/` with `config.json`, `hot/`, and SQLite WAL + FTS5 `memory.sqlite3` |
-| `handoff-mem status` | Evaluate 4D policy (`A × F × W5 × Cache TTL`); `--auto-scan` reads exact official tokens & compactions across Antigravity, Claude Code, and Codex CLI |
-| `handoff-mem hook` | Cross-harness fail-open sentinel & `SessionStart` cold-memory wakeup entrypoint (`--harness`, `--event`, `--role`, `--cooldown-sec`, `--no-cooldown`) |
-| `handoff-mem handoff` | Validate G1–G5 on rendered Markdown (`<=150` lines), publish immutable snapshot + ColdDB record + `CURRENT.md`, and emit Pointer Seed (plus optional Antigravity `--spawn`) |
+| `handoff-mem init` | Create `.handoff-mem/` with `config.json` (v2), `hot/`, and SQLite WAL + FTS5 `memory.sqlite3` |
+| `handoff-mem status` | Evaluate unified v0.3.0 policy (effective window, honest cache, 7-class compaction, zero-LLM drift); `--auto-scan` reads exact official tokens & compactions across Antigravity, Claude Code, and Codex CLI; `--verify-compact` recovers verified compactions |
+| `handoff-mem hook` | Cross-harness fail-open event-driven sentinel & `SessionStart` cold-memory wakeup entrypoint with SQLite transactional deduplication |
+| `handoff-mem handoff` | Validate G1–G5 on rendered Markdown (`<=150` lines), publish immutable snapshot + ColdDB record + `CURRENT.md`, and emit Pointer Seed + ready-to-run `handoff-mem spawn` command |
+| `handoff-mem spawn` | Spawn an Antigravity takeover window via `product.v1.ConversationService` with `pin_mode=auto|always|never` (inherits source pin/project/group + read-back verify) and safe source retirement (`mark|archive|unpin-only`, never deletes) |
+| `handoff-mem config` | Manage v2 presets (`strict|balanced|relaxed|silent`), scoped rules/overrides, and per-session silence via 6 subcommands: `show [--explain|--check]`, `preset`, `set`, `unset`, `snooze`, `mute` |
 | `handoff-mem record` | Insert `decision`, `dead_end`, `preference`, `fact`, or `handoff` into `ledger_items` (optional `--supersedes <ID>`) |
 | `handoff-mem search` | L1 search over `ledger_items` (defaults to `status = 'active'` with `0.5^(age/H)` decay; pass `--include-history` to audit history) |
 | `handoff-mem detail` | L2 full expansion by ID (`body`, `receipt_refs`, `metadata`, `supersedes_id`/`superseded_by`, optional `--lineage`) |
@@ -538,12 +542,12 @@ handoff-mem doctor --test-hook
 
 | MCP Tool | Layer | Inputs & Output Contract |
 |---|---|---|
-| `session_status` | 4D Sentinel | Evaluates telemetry (`role`, `harness`, `context_pct`, `effective_turns`, `w5_mib`, `idle_sec`, etc.) → returns `zone`, `action`, `phase`, `cache_state`, `cache_remaining_sec`, `media_equiv`, `effective_context_pct`, `reasons`, `compact_guard`, `status_line` |
+| `session_status` | Unified Sentinel | Evaluates telemetry (`role`, `harness`, `model_name`, `context_tokens`, `scan_path`, etc.) → returns `zone` (`UNKNOWN` when called without telemetry), `action` (`KEEP`/`TRIM`/`RESTORE`/`COMPACT`/`HANDOFF`), `resolved_policy`, `window_source`, `remaining_tokens`, `tokens_to_red`, `cache_evidence`, `compaction`, `drift`, `notification_state`, `reason_codes`, `compact_guard`, `status_line` |
 | `memory_search` | L1 Index | Queries `ledger_items` (`query`, `scope`, `kinds`, `topic_key`, `include_history=false`, `limit=10`); defaults strictly to `status = 'active'` + unexpired + no successor |
 | `memory_detail` | L2 Expand | Expands selected `id` / `ids[]` with full `body`, `receipt_refs`, `metadata`, `supersedes_id`/`superseded_by`, and optional `include_lineage=true` |
 | `memory_record` | State Write | Inserts `decision`, `dead_end`, `preference`, `fact`, or `handoff` into `ledger_items`; pass `supersedes_id` to atomically supersede an active item |
 | `receipt_search` | Verbatim Proof | Scans local JSONL `paths[]` live with zero LLM rewriting → returns budget-capped `@receipt:<harness>:<session>:L<line>` citations |
-| `handoff_create` | Gated Switch | Validates G1–G5 gates, writes immutable snapshot + `handoff_records` / `handoff_heads` + `CURRENT.md`, and emits 10s preference card + Single-Line Pointer Seed |
+| `handoff_create` | Gated Switch | Validates G1–G5 gates, writes immutable snapshot + `handoff_records` / `handoff_heads` + `CURRENT.md`, and emits 10s preference card + Single-Line Pointer Seed + `spawn_command` |
 
 ---
 
@@ -580,56 +584,58 @@ So I built `handoff-mem`: **a pure Python 3.9+ standard-library core (`dependenc
 
 ## Architecture and role profiles
 
-Instead of switching windows on a fixed turn count, `handoff-mem` evaluates four coupled signals — **Accuracy (`A`)**, **Flow Integrity (`F`)**, **Avoidable 5-Call Wire Payload (`W5`)**, and **Prompt Cache Thermal Window (`C`)** — and returns separate **`Zone`**, **`Action`**, and **`Phase`** states.
+Instead of switching windows on a fixed turn count, `handoff-mem v0.3.0` evaluates **Real Effective Working Windows (`Harness × Model × Mode` — 70% YELLOW / 85% RED / 95% Critical with 5% hysteresis)**, **Flow Integrity (`F`)**, **Verified Media Evidence (`W5`: `measured` / `estimated` / `potential`)**, **Honest Cache Telemetry**, **7-Class Recoverable Compaction**, and **Zero-LLM Local Drift** — returning separate **`Zone`**, **`Action`** (`KEEP` / `TRIM` / `RESTORE` / `COMPACT` / `HANDOFF`), and **`Phase`** states.
 
-> **Cache estimation note:** Cache warmth is estimated locally from idle time and role-specific TTL thresholds (`0`, `300`, or `360` seconds by default, configurable). These heuristics guide handoff timing; they do not guarantee provider-side cache hits, specific billing discounts, or zero-cost switches.
+> **Honest Cache & Window Note:** Effective working window `W = min_known(C, A, B)` follows strict 5-level provenance (`manual > runtime > host_config > preset > unknown`), never extrapolating unverified models to 1M. Cache `idle_sec` anchors strictly to the last completed model response (never `USER_INPUT` or directory `mtime`); hard `WARM`/`COLD` + exact countdown are emitted **only** when a server-authoritative `expires_at` is provided, while reference TTLs emit `LIKELY_WARM`/`LIKELY_COLD` and implicit-cache hosts report `UNKNOWN`.
 
 <details>
-<summary><strong>Expand system architecture diagram &amp; 4D decision tree (SVG + Mermaid)</strong></summary>
+<summary><strong>Expand system architecture diagram &amp; v0.3.0 decision tree (SVG + Mermaid)</strong></summary>
 
 <div align="center">
-<img src="assets/architecture_4d.svg" alt="handoff-mem 4D Policy Engine, Three-Tier Anti-Drift Memory, and 6 Harnesses + 6 MCP Tools Architecture" width="100%" />
+<img src="assets/architecture_4d.svg" alt="handoff-mem Governance Engine, Three-Tier Anti-Drift Memory, and 6 Harnesses + 6 MCP Tools Architecture" width="100%" />
 </div>
 
 ```mermaid
 flowchart TD
-    S["Evaluate Session (status / session_status)"] --> Q1{"role == critic?"}
+    S["Evaluate Session (CLI status / Hook / MCP session_status)"] --> Q1{"role == critic?"}
     Q1 -- "Contaminated" --> CCONT["Zone=RED · Phase=HANDOFF_DUE · Action=HANDOFF"]
     Q1 -- "Sealed" --> CSEAL["Zone=GREEN · Phase=CLOSE · Action=HANDOFF"]
-    Q1 -- "Clean Audit" --> Q2{"Confirmed Version / State Pollution (fresh_r)?"}
+    Q1 -- "Clean Audit" --> Q2{"Confirmed Version / State Pollution?"}
     Q2 -- "Yes & Freeze Locked" --> WAIT["Zone=RED · Phase=WAIT_SAFE · Action=KEEP (Finish Atom & Checkpoint)"]
     Q2 -- "Yes & Unlocked" --> RED["Zone=RED · Phase=HANDOFF_DUE · Action=HANDOFF"]
     Q2 -- "No" --> Q3{"Critical Fact Conflict?"}
     Q3 -- "Yes" --> BLOCK["Zone=BLOCKED · Phase=BLOCKED · Action=KEEP"]
-    Q3 -- "No" --> Q4{"Hard Capacity (U>=100% / Next Exceeds) or Hard Red-Line (text_r / payload_r / compact>=2)?"}
-    Q4 -- "Yes & Freeze Locked" --> WAIT
-    Q4 -- "Yes & Unlocked" --> RED
-    Q4 -- "No" --> Q5{"Cold Cache Opportunistic (cache=cold & U>=u_y & Unlocked)?"}
-    Q5 -- "Yes" --> COLD["Zone=YELLOW · Phase=WATCH · Action=HANDOFF (COLD_CACHE_OPPORTUNISTIC)"]
-    Q5 -- "No" --> Q6{"Yellow Pressure (fresh_y / payload_y / text_y / compact==1)?"}
-    Q6 -- "No & Telemetry Incomplete" --> UNK["Zone=UNKNOWN · Phase=WATCH · Action=KEEP (No Lossy Compact)"]
+    Q3 -- "No" --> Q4{"Missing Telemetry or COMPACT_PENDING?"}
+    Q4 -- "Yes" --> UNK["Zone=UNKNOWN · Phase=WATCH · Action=KEEP (Honest Unknown)"]
+    Q4 -- "No" --> Q5{"Capacity >= RED (85% balanced) / NEXT_STEP_OVERFLOW / Verified Media RED / High Drift (>=65)?"}
+    Q5 -- "Yes & Freeze Locked" --> WAIT
+    Q5 -- "Yes & Unlocked" --> RED
+    Q5 -- "No" --> Q6{"YELLOW (Capacity >=70% / Moderate Drift 35-64 / Unverified Compacts >=2 / Freshness / API Price Tier)?"}
+    Q6 -- "No & Window Unknown" --> UNK
     Q6 -- "No & Healthy" --> GREEN["Zone=GREEN · Phase=WORKING · Action=KEEP"]
     Q6 -- "Yes & Freeze Locked" --> YHOLD["Zone=YELLOW · Phase=WATCH · Action=KEEP"]
-    Q6 -- "Yes & payload_y / fresh_y" --> TRIM["Zone=YELLOW · Phase=WATCH · Action=TRIM"]
-    Q6 -- "Yes & Warm Cache (<TTL)" --> YHOLD
-    Q6 -- "Yes & 8-Gate Compact OK" --> CMP["Zone=YELLOW · Phase=WATCH · Action=COMPACT (1x Max, Observable Only)"]
-    Q6 -- "Yes & Guard Denied" --> YHOLD
+    Q6 -- "Yes & Moderate Drift (35-64)" --> REST["Zone=YELLOW · Phase=WATCH · Action=RESTORE (5-Line Anchor Card)"]
+    Q6 -- "Yes & Verified Media / Freshness" --> TRIM["Zone=YELLOW · Phase=WATCH · Action=TRIM"]
+    Q6 -- "Yes & API Billing + Cold Cache" --> CHAND["Zone=YELLOW · Phase=WATCH · Action=HANDOFF (COLD_CACHE_YELLOW_SWAP)"]
+    Q6 -- "Yes & Cache OFF + 8/8 Compact Guard" --> CMP["Zone=YELLOW · Phase=WATCH · Action=COMPACT (Observable Only)"]
+    Q6 -- "Yes (Hold Smoothly)" --> YHOLD
 ```
 
 </details>
 
-### 6 role profiles
+### Role profiles & per-session `role=auto` isolation
 
-Built-in thresholds in `src/handoff_mem/policy.py` are evaluated jointly via multi-signal rules (no single metric forces a switch alone except hard capacity and isolation rules):
+Capacity thresholds follow your chosen `config.json v2` preset (`strict` 60/75/90%, default **`balanced` 70/85/95%**, `relaxed` 80/90/97%, `silent`, all with **5% hysteresis**). `role=auto` resolves across 6 levels (`call_arg > session_override > handoff_snapshot > host_profile > workspace/global default > unresolved`), preventing multi-session workspaces from collapsing into one role:
 
-| Role Profile | Priority | Turns `N` (Y/R) | Context `U` (Y/R) | Avoidable `W5` (Y/R) | State TTL | Built-in Cache TTL | `/compact` Policy | Key Design Guardrail |
-|---|---|---:|---:|---:|---:|---:|---|---|
-| `orchestrator` | `A > F > C` | 24 / 50 | 45% / 68% | 4 / 16 MiB | 8 h | 360 s (warm held) | 8-gate guarded (1× max) | Keeps decisions & owners; offloads raw execution logs |
-| `coding` | `F > A > C` | 32 / 75 | 58% / 78% | 8 / 32 MiB | 4 h | 300 s (warm held) | 8-gate guarded (1× max) | Protects refactor Freeze Zone; configures `code_search_disable_rerank=True` |
-| `visual` | `C > A > F` | 6 / 18 | 32% / 58% | 8 / 32 MiB | 2 h | 300 s (warm held) | **Strictly forbidden** | `W5` & `Me` govern media pressure; use `slim` contact sheets |
-| `writing` | `F > A > C` | 45 / 100 | 62% / 82% | 2 / 8 MiB | 24 h | 300 s (warm held) | **Strictly forbidden** | Preserves verbatim approved/rejected style anchors |
-| `ops` | `A > F > C` | 10 / 25 | 35% / 55% | 4 / 16 MiB | **60 s** | 300 s (`protect_warm_cache=False`) | **Strictly forbidden** | 60s dynamic-state TTL; never auto-retry `UNKNOWN` ops |
-| `critic` | `A > C > F` | 1 / 2 | 35% / 60% | 4 / 16 MiB | 30 m | **0 s (disabled)** | **Strictly forbidden** | Zero-history isolation (`isolate_context=True`); retire once sealed |
+| Role Profile | Priority | Balanced Capacity (Y/R/Crit) | Avoidable `W5` (Y/R) | State TTL | `/compact` Policy | Key Design Guardrail |
+|---|---|---:|---:|---:|---|---|
+| `orchestrator` | `A > F > C` | 70% / 85% / 95% | 4 / 16 MiB | 8 h | 8-gate guarded (`unverified_compacts == 0`) | Keeps decisions & owners; offloads raw execution logs |
+| `coding` | `F > A > C` | 70% / 85% / 95% | 8 / 32 MiB | 4 h | 8-gate guarded (`unverified_compacts == 0`) | Protects refactor Freeze Zone; configures `code_search_disable_rerank=True` |
+| `visual` | `C > A > F` | 70% / 85% / 95% | 8 / 32 MiB | 2 h | **Strictly forbidden** | Measured `W5` & `Me` govern media pressure; directory-only `potential` never forces RED |
+| `writing` | `F > A > C` | 70% / 85% / 95% | 2 / 8 MiB | 24 h | **Strictly forbidden** | Preserves verbatim approved/rejected style anchors |
+| `ops` | `A > F > C` | 70% / 85% / 95% | 4 / 16 MiB | **60 s** | **Strictly forbidden** | 60s dynamic-state TTL; never auto-retry `UNKNOWN` ops |
+| `critic` | `A > C > F` | 70% / 85% / 95% | 4 / 16 MiB | 30 m | **Strictly forbidden** | Zero-history isolation (`isolate_context=True`); retire once sealed |
+| `unresolved` | `A > F > C` | 70% / 85% / 95% | 8 / 32 MiB | 4 h | **Strictly forbidden** | Conservative fallback when a session has no bound role |
 
 ### Related projects and design tradeoffs
 
@@ -644,7 +650,7 @@ Three open-source projects shaped how `handoff-mem` was designed:
 | **Runtime footprint** | Pure Python 3.9+ stdlib core (`dependencies = []`; requires SQLite FTS5); optional `Pillow` for `slim`; no standalone background daemon |
 | **Cold memory state machine** | `ledger_items` enforces `active` / `superseded` / `retracted` / `expired` with a single-successor unique index (`ux_ledger_one_successor`); default search hard-filters `status = 'active'` with `0.5^(age_days / H)` decay, while `--include-history` preserves audit trails via `ledger_fts` |
 | **Verbatim receipts** | `receipts.py` scans local Antigravity, Claude Code, Codex CLI, and generic JSONL transcripts live (zero LLM rewriting) and emits `@receipt:<harness>:<session>:L<line>` citations |
-| **4D handoff policy** | Combines Accuracy (`A`), Freeze Zone (`F`), Avoidable Wire Bytes (`W5`), and idle-time Prompt Cache TTL (`0 / 300 / 360s`) across 6 role profiles |
+| **Governance engine** | Evaluates unified `(Harness × Model × Mode)` windows (`70%/85%/95%` balanced + 5% hysteresis), Freeze Zone, measured vs potential media evidence, honest Cache telemetry, 7-class recoverable compaction, and zero-LLM local drift (`RESTORE` / `HANDOFF`) |
 | **Media packing (`slim`)** | Includes a zero-asset `--simulate` four-modality estimator plus local lossy WebP Q80 / JPEG contact-sheet packing with anonymous `#01` labels by default |
 | **MCP surface** | MCP `2024-11-05` stdio server (NDJSON & `Content-Length` framing) capped at 6 orthogonal tools |
 

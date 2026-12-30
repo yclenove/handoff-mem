@@ -78,12 +78,12 @@ def test_scenario_3_many_media_with_reliable_file_id_stays_green() -> None:
 
 
 def test_scenario_4_coding_refactor_red_with_freeze_enters_wait_safe() -> None:
-    """Scenario 4: Heavy coding refactor hits RED while Freeze=True -> WAIT_SAFE, no mid-refactor cut."""
+    """Scenario 4: Heavy coding refactor hits RED (>=85%) while Freeze=True -> WAIT_SAFE, no mid-refactor cut."""
     metrics = SessionMetrics(
         role="coding",
         harness="claude-code",
         effective_turns=82,
-        context_pct=81.0,
+        context_pct=86.0,
         freeze=True,
         freeze_reason="multi-file interface migration",
     )
@@ -156,13 +156,14 @@ def test_scenario_5_ops_stale_state_pollution_blocked_then_red() -> None:
 
 
 def test_scenario_7_prompt_cache_warm_protection_vs_cold_opportunistic_handoff() -> None:
-    """Scenario 7: Warm 5-min cache protects 90% discount; cold cache past soft threshold triggers zero-loss handoff."""
-    # Warm window (idle 90s < 300s TTL), coding in soft YELLOW (U=62%, N=40)
+    """Scenario 7: Reference-TTL emits honest LIKELY_WARM/LIKELY_COLD (no fake countdown); server expires_at emits hard WARM."""
+    # Reference window (idle 90s < 300s TTL, no server expires_at) -> LIKELY_WARM with remaining_sec=None
     warm = SessionMetrics(
         role="coding",
         harness="claude-code",
+        provider="anthropic",
         effective_turns=40,
-        context_pct=62.0,
+        context_pct=74.0,
         idle_sec=90.0,
         cache_ttl_sec=300,
         prompt_cache_hit_ratio=0.90,
@@ -172,32 +173,55 @@ def test_scenario_7_prompt_cache_warm_protection_vs_cold_opportunistic_handoff()
     )
     dec_warm = evaluate_session(warm)
     assert dec_warm.cache_state == "warm"
-    assert dec_warm.cache_remaining_sec == pytest.approx(210.0)
+    assert dec_warm.cache_evidence["forecast"] == "LIKELY_WARM"
+    assert dec_warm.cache_remaining_sec is None
+    assert "(~" not in dec_warm.status_line
     assert dec_warm.zone == Zone.YELLOW
     assert dec_warm.action == Action.KEEP
     assert "WARM_CACHE_PROTECTED" in dec_warm.reason_codes
 
-    # Cold window (idle 420s >= 300s TTL), same soft threshold exceeded -> zero-loss opportunistic HANDOFF
+    # Server-provided expires_at -> hard WARM with exact remaining countdown
+    exact_warm = SessionMetrics(
+        role="coding",
+        harness="claude-code",
+        provider="anthropic",
+        effective_turns=40,
+        context_pct=74.0,
+        idle_sec=90.0,
+        telemetry_as_of=1_800_000_000.0,
+        cache_expires_at=1_800_000_210.0,
+    )
+    dec_exact = evaluate_session(exact_warm)
+    assert dec_exact.cache_evidence["forecast"] == "WARM"
+    assert dec_exact.cache_remaining_sec == pytest.approx(210.0)
+    assert "Cache WARM (~210s)" in dec_exact.status_line
+
+    # Cold window (idle 420s >= 300s TTL) under API billing past 70% YELLOW -> LIKELY_COLD + clean breakpoint HANDOFF
     cold = SessionMetrics(
         role="coding",
         harness="claude-code",
+        provider="anthropic",
+        billing_mode="api",
         effective_turns=20,
-        context_pct=62.0,
+        context_pct=74.0,
         idle_sec=420.0,
         cache_ttl_sec=300,
         freeze=False,
     )
     dec_cold = evaluate_session(cold)
     assert dec_cold.cache_state == "cold"
+    assert dec_cold.cache_evidence["forecast"] == "LIKELY_COLD"
     assert dec_cold.zone == Zone.YELLOW
     assert dec_cold.action == Action.HANDOFF
     assert dec_cold.handoff_due is True
-    assert "COLD_CACHE_OPPORTUNISTIC_HANDOFF" in dec_cold.reason_codes
+    assert "COLD_CACHE_YELLOW_SWAP" in dec_cold.reason_codes
 
-    # Cold window but healthy context (U=28% < soft 58%) -> stay GREEN KEEP
+    # Cold window in GREEN (U=28% < 70%) -> stay GREEN KEEP (never swap just because cache went cold!)
     cold_healthy = SessionMetrics(
         role="coding",
         harness="claude-code",
+        provider="anthropic",
+        billing_mode="api",
         effective_turns=10,
         context_pct=28.0,
         idle_sec=600.0,
@@ -209,16 +233,16 @@ def test_scenario_7_prompt_cache_warm_protection_vs_cold_opportunistic_handoff()
 
 
 def test_eight_item_compact_guard_and_chain_limit() -> None:
-    """Verify all 8 /compact guards: passes when all 8 hold; blocks writing/ops/conflict/compact>=1; forces RED at >=2."""
+    """Verify all 8 /compact guards: passes when all 8 hold; blocks writing/ops/conflict/unverified compacts; recovers after verify."""
     policy_coding = get_role_policy("coding")
     caps_cc = get_harness_preset("claude-code")
 
-    # All 8 guards pass (with cache disabled so COMPACT is chosen)
+    # All 8 guards pass (with cache disabled so COMPACT is chosen in 70%+ YELLOW)
     good = SessionMetrics(
         role="coding",
         harness="claude-code",
         effective_turns=35,
-        context_pct=62.0,
+        context_pct=74.0,
         media_count=0,
         drift_count=0,
         compact_count=0,
@@ -241,7 +265,7 @@ def test_eight_item_compact_guard_and_chain_limit() -> None:
         role="writing",
         harness="claude-code",
         effective_turns=50,
-        context_pct=68.0,
+        context_pct=74.0,
         checkpoint_ready=True,
         params_externalized=True,
         facts_externalized=True,
@@ -252,26 +276,51 @@ def test_eight_item_compact_guard_and_chain_limit() -> None:
     assert dec_writing.compact_guard.checks["2_role_allows_compact"] is False
     assert dec_writing.action != Action.COMPACT
 
-    # Consecutive active compacts >= 2 forces RED HANDOFF
+    # 2 consecutive unverified full compacts -> YELLOW + compact guard item 8 blocked (recoverable via compact_verified=True!)
     chained = SessionMetrics(
         role="coding",
         harness="claude-code",
         effective_turns=25,
         context_pct=40.0,
-        compact_count=2,
+        full_compact_count=2,
+        unverified_compacts=2,
         has_remaining_work=True,
     )
     dec_chain = evaluate_session(chained)
-    assert dec_chain.zone == Zone.RED
-    assert dec_chain.action == Action.HANDOFF
-    assert "COMPACT_CHAIN_LIMIT" in dec_chain.reason_codes
+    assert dec_chain.zone == Zone.YELLOW
+    assert "COMPACT_CHAIN_UNVERIFIED" in dec_chain.reason_codes
     assert dec_chain.compact_guard.allowed is False
+    assert dec_chain.compact_guard.checks["8_fresh_compact_chain_and_confirmed_ops"] is False
+
+    # After verification -> unverified_compacts drops to 0 and session recovers to GREEN!
+    verified = SessionMetrics(
+        role="coding",
+        harness="claude-code",
+        effective_turns=25,
+        context_pct=40.0,
+        full_compact_count=2,
+        compact_verified=True,
+    )
+    dec_ver = evaluate_session(verified)
+    assert dec_ver.zone == Zone.GREEN
+    assert dec_ver.compaction["unverified_compacts"] == 0
 
 
 def test_critic_isolation_and_all_presets_and_roles() -> None:
-    """Verify critic 0-context isolation, role aliases, and all 6 harness presets."""
-    assert set(ROLE_POLICIES.keys()) == {"orchestrator", "coding", "visual", "writing", "ops", "critic"}
-    assert set(HARNESS_PRESETS.keys()) == {"antigravity", "claude-code", "codex", "cursor", "cline", "opencode"}
+    """Verify critic 0-context isolation, role aliases, conservative unresolved fallback, and all 7 harness presets."""
+    assert set(ROLE_POLICIES.keys()) == {"orchestrator", "coding", "visual", "writing", "ops", "critic", "unresolved"}
+    assert set(HARNESS_PRESETS.keys()) == {
+        "antigravity",
+        "claude-code",
+        "codex",
+        "cursor",
+        "cline",
+        "opencode",
+        "direct-api",
+    }
+    assert get_harness_preset("api").name == "direct-api"
+    assert get_harness_preset("direct_api").name == "direct-api"
+    assert get_harness_preset("direct-api").default_billing_mode == "api"
     assert get_harness_preset("claude-code").auto_compact_limit == 400_000
     assert get_harness_preset("codex").auto_compact_limit == 272_000
     assert resolve_role_name("control") == "orchestrator"

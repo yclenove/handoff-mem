@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "handoff-mem"
-version = "0.2.0"
+version = "0.3.0"
 description = "Cache-aware, multimodal-diet session handoff & state-machine cold memory engine for AI coding harnesses"
 readme = "README.md"
 license = { text = "MIT" }

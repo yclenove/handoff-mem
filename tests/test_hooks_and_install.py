@@ -42,8 +42,8 @@ def _write_jsonl(path: Path, rows: list[dict]) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_e2e_1_antigravity_healthy_19_turns_289k_of_1m_is_silent(tmp_path: Path) -> None:
-    """Real Antigravity 19-turn 289K/1M session with system cache images must read exact tokens and stay silent."""
+def test_e2e_1_antigravity_healthy_19_turns_289k_of_512k_is_silent(tmp_path: Path) -> None:
+    """Real Antigravity 19-turn 289K/512K (56.5%) Neon session with system cache images stays GREEN & silent."""
     ws = tmp_path / "ws"
     ws.mkdir()
     conv = tmp_path / "brain" / "sess-healthy-01"
@@ -69,8 +69,6 @@ def test_e2e_1_antigravity_healthy_19_turns_289k_of_1m_is_silent(tmp_path: Path)
     )
     _write_jsonl(logs / "transcript.jsonl", rows)
 
-    # Large images inside pruned cache trees (.system_generated/steps/, scratch/, .tempmediaStorage/, browser_sandbox/)
-    # and .system_generated/logs/ must NOT inflate active W5
     temp_media = conv / ".tempmediaStorage"
     temp_media.mkdir(parents=True)
     browser_box = conv / "browser_sandbox"
@@ -86,15 +84,14 @@ def test_e2e_1_antigravity_healthy_19_turns_289k_of_1m_is_silent(tmp_path: Path)
     scan = scan_antigravity_session(conv, now=now)
     assert scan.telemetry_confidence == "exact"
     assert scan.estimated_context_tokens == 289_245
-    assert scan.context_limit == 1_000_000
+    assert scan.context_limit == 512_000
     assert scan.model_name == "gemini-4-neon-xhigh"
     assert scan.estimated_turns == 19
     assert scan.total_user_turns == 19
     assert scan.compact_count == 0
-    assert scan.image_count == 0  # Excluded/pruned system & cache media
-    assert scan.total_bytes >= scan.transcript_bytes  # Active files & logs tracked cleanly
+    assert scan.image_count == 0
+    assert scan.total_bytes >= scan.transcript_bytes
 
-    # PreInvocation in GREEN (warm AND cold) -> silent `{}`
     payload = {
         "hookEventName": "PreInvocation",
         "conversationId": "sess-healthy-01",
@@ -107,12 +104,12 @@ def test_e2e_1_antigravity_healthy_19_turns_289k_of_1m_is_silent(tmp_path: Path)
 
 
 # ---------------------------------------------------------------------------
-# Scenario 2: Antigravity 30 CHECKPOINTs 508K/1M -> RED alert + cooldown + archive media filter
+# Scenario 2: Antigravity genuine compaction + 460K/512K RED -> event-driven dedup (zero repeat)
 # ---------------------------------------------------------------------------
 
 
-def test_e2e_2_antigravity_30_checkpoints_red_alert_then_cooldown(tmp_path: Path, monkeypatch) -> None:
-    """30 CHECKPOINTs + 508K/1M triggers RED PreInvocation once, filters pre-CP media, then suppresses via cooldown."""
+def test_e2e_2_antigravity_compaction_and_red_event_driven_dedup(tmp_path: Path, monkeypatch) -> None:
+    """30 CHECKPOINT_ONLY + 1 genuine `# Resuming from a compaction` + 460K/512K emits RED once then stays silent forever."""
     ws = tmp_path / "ws"
     (ws / ".handoff-mem").mkdir(parents=True)
     conv = tmp_path / "brain" / "sess-heavy-02"
@@ -120,30 +117,39 @@ def test_e2e_2_antigravity_30_checkpoints_red_alert_then_cooldown(tmp_path: Path
 
     t_now = 1_800_000_000.0
     t_cp = t_now - 120.0
-    # 2027-01-15T08:00:00Z style ISO matching t_cp
     from datetime import datetime, timezone
 
     cp_iso = datetime.fromtimestamp(t_cp, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    resp_iso = datetime.fromtimestamp(t_now - 10, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     rows = []
-    for i in range(30):
+    for i in range(29):
         rows.append({"type": "USER_INPUT", "content": f"old turn {i}"})
-        rows.append({"type": "CHECKPOINT", "created_at": cp_iso if i == 29 else "2026-12-20T00:00:00Z"})
+        rows.append({"type": "CHECKPOINT", "created_at": "2026-12-20T00:00:00Z"})
+    rows.append({"type": "USER_INPUT", "content": "turn before compaction"})
+    rows.append(
+        {
+            "type": "CHECKPOINT",
+            "created_at": cp_iso,
+            "content": "# Resuming from a compaction\nSummary of prior turns.",
+        }
+    )
     for i in range(4):
         rows.append({"type": "USER_INPUT", "content": f"post-cp turn {i}"})
     rows.append(
         {
             "type": "PLANNER_RESPONSE",
             "model": "gemini-4-neon-xhigh",
-            "input_tokens": 8_000,
-            "cache_read_tokens": 500_000,
+            "input_tokens": 10_000,
+            "cache_read_tokens": 450_000,
             "output_tokens": 300,
+            "created_at": resp_iso,
         }
     )
     t_path = logs / "transcript.jsonl"
     _write_jsonl(t_path, rows)
 
-    # Pre-CHECKPOINT archived screenshots must be excluded; post-CHECKPOINT screenshot must be counted
+    # Pre-compaction archived screenshot excluded; post-compaction screenshot counted
     old_img = conv / "old_archived.png"
     old_img.write_bytes(b"o" * (2 * 1024 * 1024))
     os.utime(old_img, (t_cp - 3600, t_cp - 3600))
@@ -154,18 +160,20 @@ def test_e2e_2_antigravity_30_checkpoints_red_alert_then_cooldown(tmp_path: Path
     os.utime(t_path, (t_now - 10, t_now - 10))
 
     scan = scan_antigravity_session(conv, now=t_now)
-    assert scan.compact_count == 30
+    assert scan.checkpoint_count == 29
+    assert scan.full_compact_count == 1
     assert scan.total_user_turns == 34
-    assert scan.estimated_turns == 4  # Turns since last CHECKPOINT
-    assert scan.image_count == 1  # Only post-CHECKPOINT image
-    assert scan.estimated_context_tokens == 508_000
+    assert scan.estimated_turns == 4
+    assert scan.image_count == 1
+    assert scan.estimated_context_tokens == 460_000
+    assert scan.context_limit == 512_000
     assert scan.telemetry_confidence == "exact"
 
     payload = {
         "hookEventName": "PreInvocation",
         "conversationId": "sess-heavy-02",
         "rootConversationId": "sess-heavy-02",
-        "transcriptPath": str(t_path),  # Also verifies transcriptPath -> parents[2] resolution
+        "transcriptPath": str(t_path),
         "workspacePaths": [str(ws)],
     }
 
@@ -173,28 +181,23 @@ def test_e2e_2_antigravity_30_checkpoints_red_alert_then_cooldown(tmp_path: Path
     out1 = run_hook_event("antigravity", payload, home_dir=tmp_path, now=t_now)
     msg1 = out1["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "[RED]" in msg1
-    assert "508,000/1,000,000 (exact)" in msg1
-    assert "compacts=30" in msg1
+    assert "460,000/512,000" in msg1
+    assert "compacts=1" in msg1
     assert "handoff_create" in msg1
-    assert (ws / ".handoff-mem" / "hook_state.json").exists()
 
-    # 2nd invocation 30s later (same zone, same compact_count, < min_turn_delta) -> suppressed `{}`
-    out2 = run_hook_event("antigravity", payload, home_dir=tmp_path, now=t_now + 30)
-    assert out2 == {}
+    # Sustained RED 30s later AND 24h later -> stays completely silent (event-driven, no 15m nagging!)
+    assert run_hook_event("antigravity", payload, home_dir=tmp_path, now=t_now + 30) == {}
+    assert run_hook_event("antigravity", payload, home_dir=tmp_path, now=t_now + 86_400) == {}
 
-    # Antigravity Stop event stays silent (PreInvocation rides on user turn instead of runaway Stop)
+    # Antigravity Stop event stays silent
     stop_payload = dict(payload, hookEventName="Stop")
     assert run_hook_event("antigravity", stop_payload, no_cooldown=True, home_dir=tmp_path, now=t_now + 40) == {}
 
-    # Bypass via HANDOFF_MEM_HOOK_FORCE=1 -> immediately emits again
+    # Explicit HANDOFF_MEM_HOOK_FORCE=1 still forces emit for diagnostics
     monkeypatch.setenv("HANDOFF_MEM_HOOK_FORCE", "1")
     out3 = run_hook_event("antigravity", payload, home_dir=tmp_path, now=t_now + 45)
     assert "injectSteps" in out3
     monkeypatch.delenv("HANDOFF_MEM_HOOK_FORCE", raising=False)
-
-    # After cooldown expires (>= 900s) -> emits again naturally
-    out4 = run_hook_event("antigravity", payload, home_dir=tmp_path, now=t_now + 950)
-    assert "injectSteps" in out4
 
 
 # ---------------------------------------------------------------------------
@@ -409,7 +412,7 @@ def test_e2e_5_claude_code_exact_usage_compact_boundary_and_stop_hook(tmp_path: 
     assert scan.image_count == 0  # Pre-compact image cleared after compact_boundary
     assert scan.total_user_turns == 3
 
-    # Stop hook emits systemMessage on RED (compact_count == 2)
+    # Stop hook emits systemMessage on YELLOW (2 unverified compacts)
     stop_out = run_hook_event(
         "claude-code",
         {
@@ -421,8 +424,8 @@ def test_e2e_5_claude_code_exact_usage_compact_boundary_and_stop_hook(tmp_path: 
         no_cooldown=True,
         home_dir=tmp_path,
     )
-    assert "[RED]" in stop_out["systemMessage"]
-    assert "260,000/400,000 (exact)" in stop_out["systemMessage"]
+    assert "[YELLOW]" in stop_out["systemMessage"]
+    assert "260,000/400,000" in stop_out["systemMessage"]
 
     # PreCompact hook includes Compact Guard BLOCKED rationale
     pc_out = run_hook_event(
@@ -512,21 +515,19 @@ def test_e2e_6_codex_exact_usage_cursor_followup_and_cli_context_limit_passthrou
     assert cdx_scan2.telemetry_confidence == "exact"
     assert cdx_scan2.estimated_context_tokens == 109_961
 
-    # 3. Cursor stop hook returns followup_message when RED & loop_count==0
+    # 3. Cursor stop hook returns followup_message when capacity RED (180K/200K = 90%) & loop_count==0
     cur_ws = tmp_path / "cur_ws"
     cur_ws.mkdir()
     cur_jsonl = tmp_path / "cursor_red.jsonl"
     _write_jsonl(
         cur_jsonl,
         [
-            {"type": "system", "subtype": "compact_boundary"},
-            {"type": "system", "subtype": "compact_boundary"},
             {"type": "user", "message": {"role": "user", "content": "next"}},
             {
                 "type": "assistant",
                 "message": {
                     "role": "assistant",
-                    "usage": {"input_tokens": 120_000, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0},
+                    "usage": {"input_tokens": 180_000, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0},
                     "content": [],
                 },
             },
@@ -720,10 +721,11 @@ def test_e2e_7_all_6_harnesses_install_merge_backup_idempotent_uninstall_and_doc
     assert "existing-proj-mcp" in proj_mcp["mcpServers"]
     assert "handoff-mem" in proj_mcp["mcpServers"]
 
-    # Verify Codex TOML is 100% valid TOML, preserves notify/plugins/existing_tool, adds root 272K & fenced MCP
+    # Verify Codex TOML is 100% valid TOML, preserves notify/plugins/existing_tool, adds fenced MCP (NO self-planted 272000!)
     codex_toml_after = (codex_dir / "config.toml").read_text(encoding="utf-8")
     assert "# >>> handoff-mem managed >>>" in codex_toml_after
     assert "# <<< handoff-mem managed <<<" in codex_toml_after
+    assert "model_auto_compact_token_limit" not in codex_toml_after
     assert list(codex_dir.glob("config.toml.bak.*"))
     try:
         import tomllib
@@ -731,7 +733,7 @@ def test_e2e_7_all_6_harnesses_install_merge_backup_idempotent_uninstall_and_doc
         tomllib = None
     if tomllib is not None:
         parsed_cdx = tomllib.loads(codex_toml_after)
-        assert parsed_cdx["model_auto_compact_token_limit"] == 272_000
+        assert "model_auto_compact_token_limit" not in parsed_cdx
         assert parsed_cdx["notify"][1] == "turn-ended"
         assert parsed_cdx["features"]["shell_snapshot"] is True
         assert parsed_cdx["plugins"]["browser@openai-bundled"]["enabled"] is True
@@ -897,8 +899,7 @@ def test_windows_posix_hook_command_quoting_executes_cleanly(tmp_path: Path) -> 
     env = dict(os.environ)
     env["PYTHONPATH"] = src_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     proc = subprocess.run(
-        cmd,
-        shell=True,
+        f"cmd.exe /c {cmd}" if os.name == "nt" else ["/bin/sh", "-c", cmd],
         input="{}",
         text=True,
         capture_output=True,
@@ -921,10 +922,14 @@ def test_antigravity_preinvocation_skips_disk_scan_when_invocation_num_gt_1(
     _write_jsonl(
         conv / ".system_generated" / "logs" / "transcript.jsonl",
         [
-            {"type": "CHECKPOINT", "created_at": "2026-12-30T00:00:00Z"},
-            {"type": "CHECKPOINT", "created_at": "2026-12-30T00:05:00Z"},
             {"type": "USER_INPUT", "content": "run multi-tool step"},
-            {"type": "PLANNER_RESPONSE", "input_tokens": 10_000, "cache_read_tokens": 450_000},
+            {
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 10_000,
+                "cache_read_tokens": 450_000,
+                "created_at": "2026-12-30T01:00:00Z",
+            },
         ],
     )
 
@@ -1061,8 +1066,7 @@ def test_s0_1_shell_quoting_cwe78_posix_and_real_windows_cmd_exe(tmp_path: Path)
         env = dict(os.environ)
         env["PYTHONPATH"] = src_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
         proc = subprocess.run(
-            real_cmd,
-            shell=True,
+            f"cmd.exe /c {real_cmd}",
             input="{}",
             text=True,
             capture_output=True,
@@ -1077,7 +1081,7 @@ def test_s0_1_shell_quoting_cwe78_posix_and_real_windows_cmd_exe(tmp_path: Path)
             sys.executable,
             ["-c", "import sys; print(sys.argv[1])", r"C:\100%PATH%\safe"],
         )
-        proc_pct = subprocess.run(echo_cmd, shell=True, text=True, capture_output=True, timeout=15)
+        proc_pct = subprocess.run(f"cmd.exe /c {echo_cmd}", text=True, capture_output=True, timeout=15)
         assert proc_pct.returncode == 0
         assert proc_pct.stdout.strip() == r"C:\100%PATH%\safe"
 
@@ -1092,6 +1096,7 @@ def test_s0_2_codex_toml_multiline_quoted_unclosed_bom_and_corrupt_guards(tmp_pa
     from handoff_mem.installer import TomlMergeError
 
     # 1. Multiline notify array + multiline string containing fake `[fake_table]` + UTF-8 BOM
+    #    Explicit token_limit still places cleanly before [features], while default omits self-planted 272000!
     complex_toml = (
         "\ufeff"
         + 'notify = [\n'
@@ -1104,7 +1109,13 @@ def test_s0_2_codex_toml_multiline_quoted_unclosed_bom_and_corrupt_guards(tmp_pa
         + '[features]\n'
         + 'shell_snapshot = true\n'
     )
-    merged = merge_codex_config_toml_text(complex_toml, mcp_command="/usr/bin/handoff-mem-mcp")
+    merged_default = merge_codex_config_toml_text(complex_toml, mcp_command="/usr/bin/handoff-mem-mcp")
+    assert "model_auto_compact_token_limit" not in merged_default
+    assert 'command = "/usr/bin/handoff-mem-mcp"' in merged_default
+
+    merged = merge_codex_config_toml_text(
+        complex_toml, mcp_command="/usr/bin/handoff-mem-mcp", token_limit=272_000
+    )
     assert merged.index("model_auto_compact_token_limit = 272000") < merged.index("[features]")
     assert merged.index('"""\n') < merged.index("model_auto_compact_token_limit = 272000")
     assert 'command = "/usr/bin/handoff-mem-mcp"' in merged
@@ -1279,14 +1290,15 @@ def test_s1_4_s1_6_s2_2_s2_3_s2_4_hooks_scanners_receipts_and_cli_regressions(
     from handoff_mem.adapters.base import infer_model_context_limit
     from handoff_mem.receipts import search_receipts
 
-    # S1-6 & S2-6: Claude 1M inference + word-boundary o1/o3/o4 regex (no false match on `foo1bar`)
-    assert infer_model_context_limit("claude-sonnet-5-5", "claude-code", default=400_000) == 1_000_000
-    assert infer_model_context_limit("claude-opus-4-6-1m", "claude-code", default=400_000) == 1_000_000
-    assert infer_model_context_limit("claude-sonnet-4-5", "claude-code", default=400_000) == 400_000
+    # S1-6 & v0.3.0 capabilities: verified windows only (no speculative 1M guessing!)
+    assert infer_model_context_limit("claude-sonnet-5-5", "claude-code", default=400_000) == 400_000
+    assert infer_model_context_limit("claude-opus-4-6-1m", "claude-code", default=400_000) == 400_000
+    assert infer_model_context_limit("claude-opus-4-6-1m", "direct-api") == 1_000_000
+    assert infer_model_context_limit("gemini-4-neon-xhigh", "antigravity") == 512_000
     assert infer_model_context_limit("o3-mini", "codex", default=200_000) == 272_000
-    assert infer_model_context_limit("my-foo1bar-model", "antigravity", default=1_000_000) == 1_000_000
+    assert infer_model_context_limit("my-foo1bar-model", "antigravity", default=0) == 0
 
-    # S1-6 & S2-4: Claude Code `compact_failed` / `compact_skipped` NOT counted; `<synthetic>` NOT counted in turns; 1M model inferred
+    # S1-6 & S2-4: Claude Code `compact_failed` / `compact_skipped` NOT counted; `<synthetic>` NOT counted in turns
     cc_1m = tmp_path / "cc_1m.jsonl"
     _write_jsonl(
         cc_1m,
@@ -1310,9 +1322,9 @@ def test_s1_4_s1_6_s2_2_s2_3_s2_4_hooks_scanners_receipts_and_cli_regressions(
         ],
     )
     sc_1m = scan_claude_session(cc_1m)
-    assert sc_1m.context_limit == 1_000_000
+    assert sc_1m.context_limit == 400_000
     assert sc_1m.compact_count == 0
-    assert sc_1m.estimated_turns == 2  # user + real assistant only (not <synthetic>)
+    assert sc_1m.estimated_turns == 2
     assert sc_1m.estimated_context_tokens == 300_000
 
     # S2-4: Codex does NOT double-count when both response_item(role=user) and event_msg(user_message) appear
@@ -1325,21 +1337,18 @@ def test_s1_4_s1_6_s2_2_s2_3_s2_4_hooks_scanners_receipts_and_cli_regressions(
         [
             {"type": "response_item", "payload": {"role": "user", "content": [{"type": "input_text", "text": "q1"}]}},
             {"type": "event_msg", "payload": {"type": "user_message", "text": "q1"}},
-            {"type": "event_msg", "payload": {"type": "compact_boundary"}},
-            {"type": "event_msg", "payload": {"type": "compact_boundary"}},
-            {"type": "token_usage_record", "payload": {"usage": {"input_tokens": 190_000}}},
+            {"type": "token_usage_record", "payload": {"usage": {"input_tokens": 240_000}}},
         ],
     )
     _write_jsonl(cdx_other, [{"type": "token_usage_record", "payload": {"usage": {"input_tokens": 10_000}}}])
     os.utime(cdx_target, (1_700_000_000, 1_700_000_000))
-    os.utime(cdx_other, (1_800_000_000, 1_800_000_000))  # Newer than target, tests session_id matching!
+    os.utime(cdx_other, (1_800_000_000, 1_800_000_000))
 
     sc_cdx = scan_codex_session(cdx_target)
     assert sc_cdx.estimated_turns == 1
     assert sc_cdx.total_user_turns == 1
-    assert sc_cdx.compact_count == 2
 
-    # S1-4 & S2-2 & S2-4: Codex hook matches exact session_id file, uses Stop-tailored wording, and guards stop_hook_active/subagent
+    # S1-4 & S2-2 & S2-4: Codex hook matches exact session_id file (240K/272K = 88.2% RED), uses Stop-tailored wording, and guards stop_hook_active/subagent
     ws = tmp_path / "ws"
     ws.mkdir()
     cdx_alert = run_hook_event(
@@ -1399,7 +1408,7 @@ def test_s1_4_s1_6_s2_2_s2_3_s2_4_hooks_scanners_receipts_and_cli_regressions(
     decoded = json.loads(raw_bytes.decode("ascii"))
     assert "中文决策不炸GBK" in decoded["injectSteps"][0]["systemMessage"]["systemMessage"]
 
-    # S2-3: CLI `status --scan-path ... --context-tokens` recalculates effective_context_pct instead of keeping stale scan pct
+    # S2-3: CLI `status --scan-path ... --context-tokens` recalculates effective_context_pct (256K / 512K = 50.0% on Neon!)
     conv = tmp_path / "brain" / "sess-tok-override"
     _write_jsonl(
         conv / ".system_generated" / "logs" / "transcript.jsonl",
@@ -1417,14 +1426,15 @@ def test_s1_4_s1_6_s2_2_s2_3_s2_4_hooks_scanners_receipts_and_cli_regressions(
                 "--scan-path",
                 str(conv),
                 "--context-tokens",
-                "650000",
+                "256000",
                 "--json",
             ]
         )
         == 0
     )
     st_ov = json.loads(capsys.readouterr().out)
-    assert st_ov["effective_context_pct"] == pytest.approx(65.0)
+    assert st_ov["effective_context_limit"] == 512_000
+    assert st_ov["effective_context_pct"] == pytest.approx(50.0)
 
     # S2-4: receipts.py parses modern Antigravity `type: "USER_INPUT"` lines (not only legacy `step_type`)
     hits = search_receipts("receipt_modern_type_marker", [str(conv / ".system_generated" / "logs" / "transcript.jsonl")])
